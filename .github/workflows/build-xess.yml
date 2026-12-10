@@ -1,9 +1,15 @@
-name: Build larp.exe (XeSS frame generation)
+name: Build and release larp.exe (XeSS frame generation)
 
 on:
   workflow_dispatch:
   push:
     branches: [xess-fg]
+
+permissions:
+  contents: write
+
+env:
+  TAG: v1.3.0-amd-xess.1
 
 jobs:
   build:
@@ -24,3 +30,49 @@ jobs:
           path: target/release/larp.exe
           retention-days: 14
           if-no-files-found: error
+
+      - name: Get the LarpCity v1.3.0-amd package (main branch)
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          path: pkg/Larp
+
+      - name: Make the FULL and UPDATE zips
+        shell: pwsh
+        run: |
+          $L = 'pkg/Larp'
+          Remove-Item -Recurse -Force "$L/.git" -ErrorAction SilentlyContinue
+          Copy-Item target/release/larp.exe "$L/bin/larp.exe" -Force
+          Copy-Item package/launch.ps1 "$L/bin/launch.ps1" -Force
+          Copy-Item package/options.ini "$L/options.ini" -Force
+          $sha = (Get-FileHash "$L/bin/larp.exe" -Algorithm SHA256).Hash
+          @(
+            "LarpCity v1.3.0-amd + Intel XeSS frame generation ($env:TAG) - unofficial test build",
+            "Source: github.com/$env:GITHUB_REPOSITORY, branch xess-fg, commit $env:GITHUB_SHA",
+            "Based on larpcity/larp 5abf5e339654a07935ed4b27d3a696c1d3f61f0c (release/amd-v1.3.0); XeSS port from iceboerg00/larp-amd amd-4.6.1",
+            "larp.exe SHA-256: $sha"
+          ) | Set-Content "$L/BUILD.txt" -Encoding utf8
+          New-Item -ItemType Directory -Force out, upd/Larp/bin | Out-Null
+          Compress-Archive -Path pkg/Larp -DestinationPath "out/larp-$env:TAG-windows-amd-FULL.zip"
+          Copy-Item "$L/bin/larp.exe", "$L/bin/launch.ps1" upd/Larp/bin/
+          Copy-Item "$L/BUILD.txt" upd/Larp/
+          Compress-Archive -Path upd/Larp -DestinationPath "out/larp-$env:TAG-windows-amd-UPDATE.zip"
+          "SHA=$sha" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Publish the release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $notes = @"
+          Unofficial test build: LarpCity v1.3.0-amd with Intel XeSS frame generation ported from iceboerg00/larp-amd. Untested; it may crash or show a black screen.
+
+          - FULL: the whole Larp folder (xess_fg = 2 already set in options.ini).
+          - UPDATE: extract over an existing LarpCity v1.3.0-amd Larp folder (larp.exe, launch.ps1, BUILD.txt), then add the line xess_fg = 2 to options.ini.
+
+          The first start with xess_fg on downloads Intel's XeSS SDK once (77 MB) into bin\xess. Keep FSR upscaling on in F10. To go back, set xess_fg = off.
+
+          larp.exe SHA-256: $env:SHA
+          "@
+          gh release delete $env:TAG --yes --cleanup-tag 2>$null
+          gh release create $env:TAG out/*.zip --target $env:GITHUB_SHA --prerelease --title "$env:TAG (XeSS frame generation test)" --notes $notes
