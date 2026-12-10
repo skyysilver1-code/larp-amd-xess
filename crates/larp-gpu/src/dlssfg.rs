@@ -1034,6 +1034,10 @@ fn a_discarded_recording_has_no_inputs_when_its_list_is_reused() {
     assert_eq!(take_pending(&mut pending, 2), Some("another list"));
 }
 
+/// Frames whose camera record held another field of view than the upscaler's dispatch (mid-zoom) and took the
+/// dispatch's.
+static FOV_FROM_DISPATCH: AtomicU64 = AtomicU64::new(0);
+
 /// What XeSS frame generation ([`crate::xefg`]) takes of the frame the title presents next: our copies of its depth
 /// and motion vectors (kept by the layer until the next dispatch), the part of the motion vectors used, their scale, the
 /// jitter, a reset, the flags, and the camera as world-to-view and view-to-clip matrices (row vectors, row-major), if
@@ -1132,17 +1136,44 @@ impl View {
         // Whichever way round the record has them (the title swaps the
         // dispatch's two when its depth is inverted).
         let (near, far) = (f64::from(camera.near.min(camera.far)), f64::from(camera.near.max(camera.far)));
-        let fov = f64::from(camera.fov_degrees).to_radians();
+        let recorded_fov = f64::from(camera.fov_degrees).to_radians();
         let aspect = f64::from(camera.aspect);
-        if !(near > 0.0 && far > near && far.is_finite() && fov > 0.01 && fov < 3.1 && aspect > 0.1 && aspect < 10.0) {
+        if !(near > 0.0
+            && far > near
+            && far.is_finite()
+            && recorded_fov > 0.01
+            && recorded_fov < 3.1
+            && aspect > 0.1
+            && aspect < 10.0)
+        {
             return None;
         }
         // The dispatch's planes and field of view come from this record.
         let (least, most) = (f64::from(planes[0].min(planes[1])), f64::from(planes[0].max(planes[1])));
         let close = |a: f64, b: f64| (a - b).abs() <= 1e-3 * a.abs().max(b.abs());
-        if !(close(near, least) && close(far, most) && close(fov, f64::from(dispatch_fov))) {
+        if !(close(near, least) && close(far, most)) {
             return None;
         }
+        // While the field of view changes (aiming zooms in and out over several frames), the record can hold another
+        // field of view than the dispatch for a frame: its planes and axes are still this frame's, and the picture was
+        // drawn with the dispatch's field of view, so that one is used. Frames stepped aside for it stuttered at every
+        // aim. A record whose field of view is far from the dispatch's is not taken for its camera.
+        let dispatch_fov = f64::from(dispatch_fov);
+        let fov = if close(recorded_fov, dispatch_fov) {
+            recorded_fov
+        } else if dispatch_fov > 0.01 && dispatch_fov < 3.1 && (recorded_fov / dispatch_fov - 1.0).abs() < 0.5 {
+            if FOV_FROM_DISPATCH.fetch_add(1, Relaxed) == 0 {
+                tracing::info!(
+                    recorded = recorded_fov.to_degrees(),
+                    dispatch = dispatch_fov.to_degrees(),
+                    "frame generation: the camera record's field of view differs from the upscaler's (a zoom); the \
+                     upscaler's is used and the frame is generated (said once)"
+                );
+            }
+            dispatch_fov
+        } else {
+            return None;
+        };
         let to_world = [
             [right[0], right[1], right[2], 0.0],
             [up[0], up[1], up[2], 0.0],
