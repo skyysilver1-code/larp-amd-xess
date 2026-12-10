@@ -1,0 +1,6 @@
+LarpCity v1.3.0-amd - Windows AMD (FULL)
+Official LarpCity builds come only from https://github.com/larpcity/larp/releases (other "larp" builds, such as CNF builds and other forks, are separate projects).
+Branch: release/amd-v1.3.0
+Commit: 5abf5e339654a07935ed4b27d3a696c1d3f61f0c
+Shader Cache Impact: NONE vs v1.3.0-amd-rc.1/rc.2; vs v1.2.4-amd: all shaders re-translate once, pipelines rebuild for ~124 of 1,110 programs
+larp.exe SHA-256: 31DC46A7A7C46732B7B8BCA0A7E2EFE91008FC9C763ECA566B15E85564D41E4B
