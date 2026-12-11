@@ -99,11 +99,12 @@ fn selected_interval(interval: Duration) -> Duration {
         if let Some(rate) = rate_above_sixty() {
             return interval.min(Duration::from_secs(1) / rate);
         }
-        // A cap of 40 is not a whole number of 60 Hz ticks (25 ms is 1.5 of them): the title then did not hold it,
-        // ran at 45-50 frames a second while its game clock still stepped at least 25 ms a frame, and the game ran
-        // fast. A 120 Hz clock has 25 ms in three ticks, as on a console's 120 Hz output for its 40 fps mode.
+        // A cap of 40 is not a whole number of 60 Hz ticks (25 ms is 1.5 of them): in play the title did not hold
+        // it, ran at 42-54 frames a second while its game clock still stepped at least 25 ms a frame, and the game
+        // ran fast. A 120 Hz clock did not hold it in play either. For a cap of 30 the title asks for a 30 Hz clock
+        // itself; for 40 it keeps asking for 60 Hz, so the clock runs at 40 Hz here, a tick a frame.
         if cap_rate() == Some(40) {
-            return interval.min(Duration::from_secs(1) / 120);
+            return Duration::from_secs(1) / 40;
         }
     }
     interval
