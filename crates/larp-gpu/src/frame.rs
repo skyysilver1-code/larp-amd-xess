@@ -95,9 +95,27 @@ fn rate_above_sixty() -> Option<u32> {
 /// 60 Hz device clock with a higher setting; requests for longer intervals,
 /// such as a 30 Hz sequence, are kept.
 fn selected_interval(interval: Duration) -> Duration {
-    rate_above_sixty()
-        .filter(|_| interval <= SIXTIETH)
-        .map_or(interval, |rate| interval.min(Duration::from_secs(1) / rate))
+    if interval <= SIXTIETH {
+        if let Some(rate) = rate_above_sixty() {
+            return interval.min(Duration::from_secs(1) / rate);
+        }
+        // A cap of 40 is not a whole number of 60 Hz ticks (25 ms is 1.5 of them): the title then did not hold it,
+        // ran at 45-50 frames a second while its game clock still stepped at least 25 ms a frame, and the game ran
+        // fast. A 120 Hz clock has 25 ms in three ticks, as on a console's 120 Hz output for its 40 fps mode.
+        if cap_rate() == Some(40) {
+            return interval.min(Duration::from_secs(1) / 120);
+        }
+    }
+    interval
+}
+
+/// The frame-rate cap asked for: `LARP_FRAME_RATE` when set, else the settings' `frame_rate` (None before any).
+fn cap_rate() -> Option<u32> {
+    std::env::var("LARP_FRAME_RATE")
+        .ok()
+        .and_then(|rate| rate.trim().parse::<u32>().ok())
+        .or_else(|| Some(SETTING_RATE.load(Ordering::Relaxed)))
+        .filter(|&rate| rate != 0)
 }
 
 /// The clock runs at `interval` from now, after the last tick handed out.
