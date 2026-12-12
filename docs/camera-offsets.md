@@ -14,11 +14,16 @@ runs, and are saved in `settings.ini` like the other F10 options.
 `default` leaves the title's own camera. The offsets are in the camera's own
 axes and ease in over about a quarter of a second. First-person views (the
 title's own, or F7), cinematic cameras, cutscenes, menus, on foot and aircraft
-are left alone. The hook is the same place as the upstream field-of-view
-option, so do not combine the two.
+are left alone. The offsets are applied to the title's own camera frame, just before it is
+copied for the viewport, so what else reads that frame (the character's hair)
+follows too; the viewport's copy is the fallback. Do not combine with the
+upstream field-of-view option.
 
 `play.log.err` says `camera: hook installed`, `camera: option changed` for each
 change, and logs the title's camera matrix once at the first frame it changes.
 A frame that is not a camera matrix is left alone and logged once.
 
 The title's frame matrix has the rows right, forward, up (z up) and position.
+
+`camera: source frame hook installed` says the source frame is hooked; if it
+says `not hooked`, only the viewport follows the offsets.

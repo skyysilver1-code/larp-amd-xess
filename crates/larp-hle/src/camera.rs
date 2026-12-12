@@ -36,6 +36,13 @@ const VIEWPORT_FROM_FRAME: usize = 0x0087_4e80;
 /// The vertical field of view in a camera frame, degrees (`f32`).
 const FRAME_FOV: usize = 0x50;
 
+/// `0x140a81b12: call 0x1453af8b0`, the copy of the title's camera frame
+/// (the global the camera system writes, `rdx`) into the local one the
+/// viewport is made from (`rcx`). Moving the source moves everything that
+/// reads it, not only the viewport.
+const FRAME_COPY_CALL_SITE: usize = 0x0a81_b12;
+const FRAME_COPY: usize = 0x053a_f8b0;
+
 /// The title's own first-person view mode, as `larp_hle::firstperson` has it.
 const FIRST_PERSON_MODE: u32 = 2;
 
@@ -76,6 +83,9 @@ fn current() -> Offsets {
     Offsets::new(get(Field::Distance), get(Field::Height), get(Field::Pitch), get(Field::Zoom))
 }
 
+/// A camera frame: its matrix and vertical field of view.
+type Frame = (offsets::Matrix, f32);
+
 struct State {
     /// How much of the offsets is in play, 0 to 1.
     weight: f32,
@@ -84,9 +94,47 @@ struct State {
     logged: bool,
     /// A frame that was not a camera has been logged.
     warned: bool,
+    /// The source frame as the title wrote it, and as we left it. If the
+    /// frame in memory is still what we left, the title has not written it
+    /// again and the offsets are made from the first, so they never pile up.
+    base: Option<Frame>,
+    out: Option<Frame>,
+    /// The source frame was moved this tick, so the viewport's copy is not.
+    applied: bool,
 }
 
-static STATE: Mutex<State> = Mutex::new(State { weight: 0.0, at: None, logged: false, warned: false });
+static STATE: Mutex<State> = Mutex::new(State {
+    weight: 0.0,
+    at: None,
+    logged: false,
+    warned: false,
+    base: None,
+    out: None,
+    applied: false,
+});
+
+fn same(a: &Frame, b: &Frame) -> bool {
+    a.1.to_bits() == b.1.to_bits() && a.0.iter().zip(&b.0).all(|(x, y)| x.to_bits() == y.to_bits())
+}
+
+/// One tick of the ease: how much of the offsets is in play now, 0 to 1.
+fn step(state: &mut State, offsets: Offsets) -> f32 {
+    let now = Instant::now();
+    let seconds = state.at.replace(now).map_or(0.0, |was| now.duration_since(was).as_secs_f32());
+    if cut() {
+        state.weight = 0.0;
+    } else {
+        // A change of seat eases in or out.
+        let riding = matches!(vehicle::seat(), Seat::Driver | Seat::Passenger);
+        let target = if riding && !offsets.is_none() { 1.0 } else { 0.0 };
+        let part = if seconds == 0.0 { 1.0 } else { 1.0 - (-seconds / EASE_SECONDS).exp() };
+        state.weight += (target - state.weight) * part;
+        if (state.weight - target).abs() < NEGLIGIBLE {
+            state.weight = target;
+        }
+    }
+    state.weight
+}
 
 /// The title is not showing a view we change at all, so the offsets leave
 /// at once rather than ease: a cutscene or cinematic camera, a menu or
@@ -105,22 +153,12 @@ fn cut() -> bool {
 /// writable, a matrix then the field of view at [`FRAME_FOV`].
 unsafe fn adjust(frame: usize) {
     let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
-    let now = Instant::now();
-    let seconds = state.at.replace(now).map_or(0.0, |was| now.duration_since(was).as_secs_f32());
-    let offsets = current();
-    if cut() {
-        state.weight = 0.0;
-    } else {
-        // A change of seat eases in or out.
-        let riding = matches!(vehicle::seat(), Seat::Driver | Seat::Passenger);
-        let target = if riding && !offsets.is_none() { 1.0 } else { 0.0 };
-        let part = if seconds == 0.0 { 1.0 } else { 1.0 - (-seconds / EASE_SECONDS).exp() };
-        state.weight += (target - state.weight) * part;
-        if (state.weight - target).abs() < NEGLIGIBLE {
-            state.weight = target;
-        }
+    if std::mem::take(&mut state.applied) {
+        // The source frame was moved this tick and the copy has it.
+        return;
     }
-    let weight = state.weight;
+    let offsets = current();
+    let weight = step(&mut state, offsets);
     if weight < NEGLIGIBLE {
         return;
     }
@@ -159,7 +197,78 @@ unsafe fn adjust(frame: usize) {
     }
 }
 
-/// Before the viewport is made: the camera frame moved by the offsets.
+/// Moves the title's source camera frame (the one the local copy and so
+/// the viewport are made from), by the offsets; puts it back when they are
+/// not in play.
+///
+/// # Safety
+/// `frame` is the title's camera frame global: readable and writable, a
+/// matrix then the field of view at [`FRAME_FOV`].
+unsafe fn adjust_source(frame: usize) {
+    let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
+    let offsets = current();
+    let weight = step(&mut state, offsets);
+    let at = (frame + FRAME_FOV) as *mut f32;
+    // SAFETY: the caller's frame; sixteen floats of matrix, then the field of view.
+    let found: Frame = unsafe { ((frame as *const offsets::Matrix).read_unaligned(), at.read_unaligned()) };
+    // Still what we left: the title has not written it since, so start from its own.
+    let ours = matches!(&state.out, Some(out) if same(out, &found));
+    let input = if ours { state.base.unwrap_or(found) } else { found };
+    state.base = Some(input);
+    state.out = None;
+    state.applied = false;
+    let put = |frame_in: &Frame| {
+        // SAFETY: as above.
+        unsafe {
+            (frame as *mut offsets::Matrix).write_unaligned(frame_in.0);
+            at.write_unaligned(frame_in.1);
+        }
+    };
+    let camera = offsets::is_camera(&input.0);
+    if weight < NEGLIGIBLE || !camera {
+        if ours {
+            put(&input);
+        }
+        if !camera && weight >= NEGLIGIBLE && !state.warned {
+            state.warned = true;
+            tracing::warn!(matrix = ?input.0, "camera: the source frame is not a camera matrix, left alone");
+        }
+        return;
+    }
+    let mut matrix = input.0;
+    offsets::apply(&mut matrix, offsets, weight);
+    let made: Frame = (matrix, offsets::zoomed(input.1, offsets.zoom, weight));
+    put(&made);
+    state.out = Some(made);
+    state.applied = true;
+    if !state.logged {
+        state.logged = true;
+        tracing::info!(
+            right = ?&input.0[0..3],
+            forward = ?&input.0[4..7],
+            up = ?&input.0[8..11],
+            position = ?&input.0[12..15],
+            fov = input.1,
+            weight,
+            "camera: the first vehicle frame changed (the source frame as the title had it)"
+        );
+    }
+}
+
+/// Before the title copies its camera frame: the source moved by the offsets.
+unsafe extern "C" fn copying_frame(regs: *mut Regs) {
+    // SAFETY: `callhook`'s saved registers.
+    let frame = unsafe { (*regs).rdx } as usize;
+    if frame == 0 {
+        return;
+    }
+    // A panic must not cross into the title.
+    // SAFETY: the call's second argument, the source camera frame.
+    let _ = std::panic::catch_unwind(|| unsafe { adjust_source(frame) });
+}
+
+/// Before the viewport is made: the camera frame moved by the offsets, if
+/// the source was not (the fallback).
 unsafe extern "C" fn making_viewport(regs: *mut Regs) {
     // SAFETY: `callhook`'s saved registers.
     let frame = unsafe { (*regs).rdx } as usize;
@@ -188,6 +297,14 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
             unsafe { vehicle::know_image(base) };
             tracing::info!("camera: hook installed (F10, Controls, Camera)");
         }
-        Err(e) => tracing::warn!(error = %e, "camera: not hooked, the vehicle camera options do nothing"),
+        Err(e) => {
+            tracing::warn!(error = %e, "camera: not hooked, the vehicle camera options do nothing");
+            return;
+        }
+    }
+    // SAFETY: as above.
+    match unsafe { callhook::redirect_call(base + FRAME_COPY_CALL_SITE, base + FRAME_COPY, copying_frame) } {
+        Ok(()) => tracing::info!("camera: source frame hook installed (what reads the camera follows the offsets)"),
+        Err(e) => tracing::warn!(error = %e, "camera: the source frame is not hooked, only the viewport follows the offsets"),
     }
 }
