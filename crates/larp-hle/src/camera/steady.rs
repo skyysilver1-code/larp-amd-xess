@@ -41,6 +41,26 @@ fn rotate(v: V3, axis: V3, angle: f32) -> V3 {
     add(add(scale(v, cos), scale(cross(axis, v), sin)), scale(axis, dot(axis, v) * (1.0 - cos)))
 }
 
+/// `point` in the axes of the camera `m` (its rows right, forward, up): how
+/// far to its right, ahead and up it is.
+pub fn relative(m: &Matrix, point: V3) -> V3 {
+    let d = sub(point, [m[12], m[13], m[14]]);
+    [
+        dot(d, [m[0], m[1], m[2]]),
+        dot(d, [m[4], m[5], m[6]]),
+        dot(d, [m[8], m[9], m[10]]),
+    ]
+}
+
+/// The place at `rel` (right, ahead, up) in the axes of the camera `m`.
+pub fn absolute(m: &Matrix, rel: V3) -> V3 {
+    let position = [m[12], m[13], m[14]];
+    let right = scale([m[0], m[1], m[2]], rel[0]);
+    let ahead = scale([m[4], m[5], m[6]], rel[1]);
+    let up = scale([m[8], m[9], m[10]], rel[2]);
+    add(add(add(position, right), ahead), up)
+}
+
 /// The angle (radians, up positive) the camera at `camera` is over the
 /// level through `pivot`; `None` when it is too near, too far or too
 /// nearly straight over the pivot to be a follow camera's.
@@ -104,6 +124,18 @@ mod tests {
 
     fn at(m: &Matrix) -> V3 {
         [m[12], m[13], m[14]]
+    }
+
+    #[test]
+    fn a_place_in_the_camera_s_axes_and_back() {
+        let m = camera();
+        let rel = relative(&m, PIVOT);
+        // Six metres ahead, two below, none aside.
+        assert!((rel[0]).abs() < 1.0e-5 && (rel[1] - 6.0).abs() < 1.0e-5 && (rel[2] + 2.0).abs() < 1.0e-5, "{rel:?}");
+        let back = absolute(&m, rel);
+        for i in 0..3 {
+            assert!((back[i] - PIVOT[i]).abs() < 1.0e-4);
+        }
     }
 
     #[test]

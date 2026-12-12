@@ -90,7 +90,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ("look.section.mouse", &["+sensitivity", "+invert_y", "+wheel_invert"]),
             (
                 "look.section.camera",
-                &["first_person", "vehicle_cam_distance", "vehicle_cam_height", "vehicle_cam_pitch", "vehicle_cam_zoom", "vehicle_cam_steady", "+vehicle_auto_center"],
+                &["first_person", "vehicle_cam_distance", "vehicle_cam_height", "vehicle_cam_pitch", "vehicle_cam_zoom", "vehicle_cam_steady", "vehicle_cam_recenter", "+vehicle_auto_center"],
             ),
             ("look.section.vehicle", &["*keyboard_driving"]),
             ("look.section.pad", &["+controls", "+prompts", "+ds_triggers", "+ds_trigger_strength", "+ds_lightbar", "+ds_haptics", "+haptics_gain"]),

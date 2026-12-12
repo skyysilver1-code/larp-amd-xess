@@ -1018,6 +1018,8 @@ impl State {
         let fallback = (!any_pad).then(PadState::default);
         // The right stick's press, from any pad or the key that sends it.
         let mut right_stick = false;
+        // The camera stick, up or down and in any direction, for the camera's held angle.
+        let (mut look_up_down, mut look_about) = (false, false);
         for (slot, pad) in pads.into_iter().chain([fallback]).enumerate() {
             // The keyboard also presses every connected pad: hosts list
             // pads that press nothing (a keyboard's analog-joystick
@@ -1027,10 +1029,13 @@ impl State {
             let keys = self.taps[slot].poll(typed, capture && pad.is_some(), now);
             let pad = pad.map(|p| with_keys(p, &keys));
             right_stick |= pad.is_some_and(|p| p.buttons & RIGHT_STICK != 0);
+            look_up_down |= pad.is_some_and(|p| p.right_y.abs() > 0.15);
+            look_about |= pad.is_some_and(|p| p.right_x.abs() > 0.15);
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
         // A tap of it recenters the vehicle camera; the title is told as usual.
         crate::vehicle::watch_recenter_button(right_stick);
+        crate::camera::note_look(look_up_down, look_about);
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
         events
     }

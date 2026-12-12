@@ -82,6 +82,19 @@ static EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
 /// forward direction, as `f32` bits, and when (`EPOCH` microseconds, 0: not yet).
 static VIEW: [AtomicU32; 6] = [const { AtomicU32::new(0) }; 6];
 static VIEW_AT: AtomicU64 = AtomicU64::new(0);
+/// The player looked up or down last at this (`EPOCH` microseconds, 0: not yet).
+static LOOKED_AT: AtomicU64 = AtomicU64::new(0);
+/// The player turned the camera in any direction last at this.
+static LOOKED_ABOUT_AT: AtomicU64 = AtomicU64::new(0);
+/// The way the vehicle drove: a level unit direction (`f32` bits x, y), and
+/// when it was last taken (0: not known).
+static TRAVEL: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+static TRAVEL_AT: AtomicU64 = AtomicU64::new(0);
+/// The held angle lets go while the player looks up or down, and for this
+/// long after, microseconds.
+const LOOK_RELEASE_US: u64 = 450_000;
+/// Moving at least this fast (m/s), the camera's way is the vehicle's.
+const TRAVEL_SPEED: f32 = 3.0;
 /// The view is this old, microseconds, and it is no longer the camera's.
 const VIEW_STALE_US: u64 = 500_000;
 
@@ -103,6 +116,39 @@ pub fn own_view() -> Option<([f32; 3], [f32; 3])> {
     }
     let get = |i: usize| f32::from_bits(VIEW[i].load(Ordering::Relaxed));
     Some(([get(0), get(1), get(2)], [get(3), get(4), get(5)]))
+}
+
+/// The player is turning the camera now (a stick or the mouse), as of this
+/// poll: `up_down` if up or down, `about` if in any direction. The held
+/// angle lets go of up and down for a moment.
+pub fn note_look(up_down: bool, about: bool) {
+    let now = EPOCH.elapsed().as_micros() as u64 + 1;
+    if up_down {
+        LOOKED_AT.store(now, Ordering::Relaxed);
+    }
+    if about || up_down {
+        LOOKED_ABOUT_AT.store(now, Ordering::Relaxed);
+    }
+}
+
+fn within(stamp: &AtomicU64, us: u64) -> bool {
+    let at = stamp.load(Ordering::Relaxed);
+    at != 0 && (EPOCH.elapsed().as_micros() as u64 + 1).saturating_sub(at) < us
+}
+
+fn looked_within(us: u64) -> bool {
+    within(&LOOKED_AT, us)
+}
+
+/// The way the vehicle has been driving, a level unit direction, as seen
+/// from how the camera that follows it moved; `None` before it has gone
+/// anywhere (or when not riding).
+pub fn travel_direction() -> Option<[f32; 3]> {
+    if TRAVEL_AT.load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    let get = |i: usize| f32::from_bits(TRAVEL[i].load(Ordering::Relaxed));
+    Some([get(0), get(1), 0.0])
 }
 
 /// An option of the menu.
@@ -150,11 +196,18 @@ struct State {
     sample_at: Option<Instant>,
     sample_pos: [f32; 3],
     /// For the held angle: the angle (radians) above the vehicle the camera
-    /// had when it was last slow, the vehicle's last place and the time of
-    /// it, and its speed (smoothed).
+    /// had when it was last slow or being looked with, how far the hold is
+    /// let in since (0 to 1), where the camera was and when, how fast it
+    /// goes (smoothed), where the vehicle is from it in its own axes
+    /// (smoothed), and when it was last logged.
     rest: Option<f32>,
-    car_prev: Option<(Instant, [f32; 3])>,
-    car_speed: f32,
+    ramp: f32,
+    cam_prev: Option<(Instant, [f32; 3])>,
+    speed: f32,
+    car_rel: Option<[f32; 3]>,
+    hold_logged: Option<Instant>,
+    /// Where the camera was and when, for the way the vehicle drove.
+    travel_prev: Option<(Instant, [f32; 3])>,
 }
 
 static STATE: Mutex<State> = Mutex::new(State {
@@ -168,8 +221,12 @@ static STATE: Mutex<State> = Mutex::new(State {
     sample_at: None,
     sample_pos: [0.0; 3],
     rest: None,
-    car_prev: None,
-    car_speed: 0.0,
+    ramp: 0.0,
+    cam_prev: None,
+    speed: 0.0,
+    car_rel: None,
+    hold_logged: None,
+    travel_prev: None,
 });
 
 /// While riding, twice a second: the title's own camera (before the
@@ -204,36 +261,107 @@ fn sample(state: &mut State, own: &Frame, weight: f32) {
     );
 }
 
+/// The time constant of the smoothing of where the vehicle is from the camera.
+const CAR_SMOOTH_SECONDS: f32 = 0.25;
+/// How long the held angle takes to come back in after a look.
+const RAMP_SECONDS: f32 = 0.3;
+/// A held angle further than this (radians, 20 degrees) from the camera's is
+/// not about speed: it is taken as the new one.
+const MOST_HELD_BY: f32 = 0.35;
+
 /// Holds the camera `m`'s angle above the vehicle at what it was when the
-/// vehicle was slow, more the faster it goes. Whether it moved the camera.
+/// vehicle was slow, more the faster it goes, and lets go of it while the
+/// player looks up or down (and takes the angle looked to as the new one).
+/// Whether it moved the camera.
 fn steady_hold(state: &mut State, m: &mut offsets::Matrix) -> bool {
     let position = [m[12], m[13], m[14]];
-    let Some((car, _)) = vehicle::car_pose(position) else {
-        state.car_prev = None;
-        return false;
-    };
     let now = Instant::now();
-    match state.car_prev.replace((now, car)) {
+    let seconds = match state.cam_prev.replace((now, position)) {
         Some((at, was)) => {
             let seconds = now.duration_since(at).as_secs_f32();
             if seconds > 0.004 {
-                let d = [car[0] - was[0], car[1] - was[1], car[2] - was[2]];
+                let d = [position[0] - was[0], position[1] - was[1], position[2] - was[2]];
                 let speed = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt() / seconds;
-                state.car_speed += (speed - state.car_speed) * 0.25;
+                state.speed += (speed.min(150.0) - state.speed) * 0.25;
             }
+            seconds.clamp(0.001, 0.1)
         }
-        None => state.car_speed = 0.0,
-    }
-    let Some(angle) = steady::elevation(position, car) else {
+        None => {
+            state.speed = 0.0;
+            0.016
+        }
+    };
+    let Some((car, _)) = vehicle::car_pose(position) else {
+        state.car_rel = None;
         return false;
     };
-    if state.car_speed < REST_SPEED {
+    // The vehicle's place in the camera's own axes: it hardly changes while
+    // the camera follows, so it is smoothed, and a vehicle's bounce does not
+    // shake the camera.
+    let seen = steady::relative(m, car);
+    let k = 1.0 - (-seconds / CAR_SMOOTH_SECONDS).exp();
+    let rel = match state.car_rel {
+        Some(was) => [was[0] + (seen[0] - was[0]) * k, was[1] + (seen[1] - was[1]) * k, was[2] + (seen[2] - was[2]) * k],
+        None => seen,
+    };
+    state.car_rel = Some(rel);
+    let pivot = steady::absolute(m, rel);
+    let Some(angle) = steady::elevation(position, pivot) else {
+        return false;
+    };
+    let looking = looked_within(LOOK_RELEASE_US);
+    let rest = *state.rest.get_or_insert(angle);
+    let letting_go = state.speed < REST_SPEED || looking || (rest - angle).abs() > MOST_HELD_BY;
+    if letting_go {
         state.rest = Some(angle);
+        state.ramp = 0.0;
+    } else {
+        state.ramp += (1.0 - state.ramp) * (1.0 - (-seconds / RAMP_SECONDS).exp());
+    }
+    let weight = ((state.speed - REST_SPEED) / REST_SPEED).clamp(0.0, 1.0) * state.ramp;
+    if state.hold_logged.is_none_or(|at| now.duration_since(at).as_secs_f32() >= 1.0) {
+        state.hold_logged = Some(now);
+        tracing::info!(
+            speed_mps = state.speed,
+            angle_degrees = angle.to_degrees(),
+            held_degrees = state.rest.unwrap_or(angle).to_degrees(),
+            looking,
+            weight,
+            "camera: height hold"
+        );
+    }
+    if letting_go {
         return false;
     }
-    let rest = *state.rest.get_or_insert(angle);
-    let weight = ((state.car_speed - REST_SPEED) / REST_SPEED).clamp(0.0, 1.0);
-    steady::hold(m, car, rest, weight)
+    steady::hold(m, pivot, state.rest.unwrap_or(angle), weight)
+}
+
+/// The way the vehicle drives, from how the camera that follows it moves:
+/// a level unit direction kept for the recenter, taken from the camera's
+/// own place (before any change of ours) every quarter second the camera
+/// goes quickly, and not while the player turns the camera about by hand.
+fn track_travel(state: &mut State, m: &offsets::Matrix) {
+    let now = Instant::now();
+    let position = [m[12], m[13], m[14]];
+    let Some((at, was)) = state.travel_prev else {
+        state.travel_prev = Some((now, position));
+        return;
+    };
+    let seconds = now.duration_since(at).as_secs_f32();
+    if seconds < 0.25 {
+        return;
+    }
+    state.travel_prev = Some((now, position));
+    if within(&LOOKED_ABOUT_AT, LOOK_RELEASE_US) {
+        return;
+    }
+    let (dx, dy) = (position[0] - was[0], position[1] - was[1]);
+    let level = dx.hypot(dy);
+    if level / seconds >= TRAVEL_SPEED {
+        TRAVEL[0].store((dx / level).to_bits(), Ordering::Relaxed);
+        TRAVEL[1].store((dy / level).to_bits(), Ordering::Relaxed);
+        TRAVEL_AT.store(EPOCH.elapsed().as_micros() as u64 + 1, Ordering::Release);
+    }
 }
 
 /// Riding in a vehicle in a view we change (not first person, a cutscene or a menu).
@@ -360,12 +488,20 @@ unsafe fn adjust_source(frame: usize) {
     let mut made = input;
     let mut changed = false;
     if camera {
+        if riding_now() {
+            track_travel(&mut state, &input.0);
+        } else {
+            state.travel_prev = None;
+            TRAVEL_AT.store(0, Ordering::Release);
+        }
         if STEADY.load(Ordering::Relaxed) && riding_now() {
             changed |= steady_hold(&mut state, &mut made.0);
         } else {
-            state.car_prev = None;
+            state.cam_prev = None;
             state.rest = None;
-            state.car_speed = 0.0;
+            state.ramp = 0.0;
+            state.speed = 0.0;
+            state.car_rel = None;
         }
         if weight >= NEGLIGIBLE {
             offsets::apply(&mut made.0, offsets, weight);

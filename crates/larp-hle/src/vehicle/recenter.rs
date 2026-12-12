@@ -100,6 +100,39 @@ pub fn distance(rows: &Rows, near: [f32; 3]) -> f32 {
     (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt()
 }
 
+/// How far from the camera's own move the move of a candidate transform is,
+/// as a part of the camera's move, if the candidate is a vehicle the camera
+/// follows: it moved with the camera (the camera trails the vehicle, so
+/// the two moves are alike) and its forward row points the way it moved.
+/// `None` when the camera has not moved far enough to tell, or the
+/// candidate did not move with it (a frozen copy, another vehicle).
+pub fn live_score(camera_move: [f32; 3], candidate_move: [f32; 3], forward: [f32; 3]) -> Option<f32> {
+    let length = |v: [f32; 3]| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    let travelled = length(camera_move);
+    if !(travelled.is_finite() && travelled >= MOVE_TO_TELL) {
+        return None;
+    }
+    let off = [
+        candidate_move[0] - camera_move[0],
+        candidate_move[1] - camera_move[1],
+        candidate_move[2] - camera_move[2],
+    ];
+    let score = length(off) / travelled;
+    if !(score.is_finite() && score <= LIVE_WITHIN) {
+        return None;
+    }
+    // Moving forward: its nose points the way it went.
+    let went = length(candidate_move);
+    let along = (forward[0] * candidate_move[0] + forward[1] * candidate_move[1] + forward[2] * candidate_move[2]) / went;
+    (along > 0.8).then_some(score)
+}
+
+/// The camera has to have moved this far (metres) for a candidate's move
+/// to be told from a frozen one's.
+pub const MOVE_TO_TELL: f32 = 4.0;
+/// A live candidate's move is within this part of the camera's move of it.
+pub const LIVE_WITHIN: f32 = 0.3;
+
 /// The heading and pitch `elapsed` seconds into a pass that began at
 /// `from` and is going to `to`, and whether it has arrived: it eases out
 /// (fast, then settling).
@@ -233,5 +266,21 @@ mod tests {
         assert!(h < 0.0);
         let ((h, _), _) = at((0.0, 0.0), (2.0, 0.0), 0.1);
         assert!(h > 0.0 && h < 2.0);
+    }
+
+    #[test]
+    fn a_frozen_copy_is_not_live_and_a_vehicle_that_went_with_the_camera_is() {
+        let went = [10.0, 0.0, 0.0];
+        let nose = [1.0, 0.0, 0.0];
+        // Went along with the camera, nose along its move.
+        assert!(live_score(went, [9.5, 0.2, 0.0], nose).is_some_and(|s| s < 0.1));
+        // A frozen copy did not move.
+        assert_eq!(live_score(went, [0.0, 0.0, 0.0], nose), None);
+        // Moved, but not with the camera (another vehicle).
+        assert_eq!(live_score(went, [0.0, 10.0, 0.0], nose), None);
+        // Went with the camera, but its "forward" is its side: not the nose.
+        assert_eq!(live_score(went, [10.0, 0.0, 0.0], [0.0, 1.0, 0.0]), None);
+        // The camera has not moved far enough to tell.
+        assert_eq!(live_score([1.0, 0.0, 0.0], [1.0, 0.0, 0.0], nose), None);
     }
 }

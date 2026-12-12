@@ -63,3 +63,9 @@ camera)` twice a second: speed in metres per second, the camera's height,
 its tilt in degrees and the field of view, all as the title has them before
 our offsets. Drive from a stop up to speed and back, then send the log: it
 shows what speed does to the camera's height and tilt.
+
+## xess.19: what changed
+
+- **Recenter and the height hold now use the live vehicle.** The vehicle's memory holds frozen copies of its place (where it spawned or last stopped) that look like its transform. The search now keeps every candidate near the camera and takes the one that went with the camera once it has moved 4 m (and whose nose points the way it went). Until then (the first metres of a drive) the recenter turns the camera to the way the vehicle has been driving, and does nothing if that is not known yet. The log says `the vehicle's transform found (it went with the camera)` and, on each tap, which source the nose came from.
+- **Hold height at speed lets go while you look up or down.** The stick or the mouse's vertical motion releases the hold (and a moment after); the angle you look to becomes the held one. The vehicle's place is smoothed in the camera's own axes so its bounce does not shake the camera. The log has a `camera: height hold` line each second while it is on.
+- **F10, Picture: "Vehicle camera: tap R3 to recenter"** (on by default) turns the R3 tap off.
