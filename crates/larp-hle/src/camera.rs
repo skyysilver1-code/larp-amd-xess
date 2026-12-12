@@ -16,9 +16,10 @@
 //! a camera matrix, and on foot or in an aircraft.
 
 mod offsets;
+mod steady;
 
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{LazyLock, Mutex, PoisonError};
 use std::time::Instant;
 
 use larp_loader::callhook::{self, Regs};
@@ -50,6 +51,9 @@ const FIRST_PERSON_MODE: u32 = 2;
 const EASE_SECONDS: f32 = 0.25;
 /// How often the title's own camera is logged while riding (`sample`).
 const SAMPLE_SECONDS: f32 = 0.5;
+/// The car is taken as at rest below this speed (m/s) and the held angle is
+/// fully in play from twice this.
+const REST_SPEED: f32 = 1.5;
 /// Below this weight nothing is changed.
 const NEGLIGIBLE: f32 = 0.0005;
 
@@ -61,6 +65,45 @@ static VALUES: [AtomicU32; 4] = [
     AtomicU32::new(0),
     AtomicU32::new(1.0_f32.to_bits()),
 ];
+
+/// "Hold height at speed" (F10): the camera's angle above the vehicle is kept
+/// as it was when the vehicle was slow, so speed does not lift or lower it.
+static STEADY: AtomicBool = AtomicBool::new(false);
+
+/// The option's value (`crate::settings`).
+pub fn set_steady(on: bool) {
+    if STEADY.swap(on, Ordering::Relaxed) != on {
+        tracing::info!(on, "camera: hold height at speed changed");
+    }
+}
+
+static EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
+/// The title's own camera last seen (before our changes): position and
+/// forward direction, as `f32` bits, and when (`EPOCH` microseconds, 0: not yet).
+static VIEW: [AtomicU32; 6] = [const { AtomicU32::new(0) }; 6];
+static VIEW_AT: AtomicU64 = AtomicU64::new(0);
+/// The view is this old, microseconds, and it is no longer the camera's.
+const VIEW_STALE_US: u64 = 500_000;
+
+fn publish_view(m: &offsets::Matrix) {
+    let now = EPOCH.elapsed().as_micros() as u64 + 1;
+    for (slot, v) in VIEW.iter().zip([m[12], m[13], m[14], m[4], m[5], m[6]]) {
+        slot.store(v.to_bits(), Ordering::Relaxed);
+    }
+    VIEW_AT.store(now, Ordering::Release);
+}
+
+/// Where the title's own camera is and which way it looks (a direction),
+/// as of the last tick; `None` if it has not been seen lately.
+pub fn own_view() -> Option<([f32; 3], [f32; 3])> {
+    let at = VIEW_AT.load(Ordering::Acquire);
+    let now = EPOCH.elapsed().as_micros() as u64 + 1;
+    if at == 0 || now.saturating_sub(at) > VIEW_STALE_US {
+        return None;
+    }
+    let get = |i: usize| f32::from_bits(VIEW[i].load(Ordering::Relaxed));
+    Some(([get(0), get(1), get(2)], [get(3), get(4), get(5)]))
+}
 
 /// An option of the menu.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -106,6 +149,12 @@ struct State {
     /// The last drive sample: when, and where the title's camera was.
     sample_at: Option<Instant>,
     sample_pos: [f32; 3],
+    /// For the held angle: the angle (radians) above the vehicle the camera
+    /// had when it was last slow, the vehicle's last place and the time of
+    /// it, and its speed (smoothed).
+    rest: Option<f32>,
+    car_prev: Option<(Instant, [f32; 3])>,
+    car_speed: f32,
 }
 
 static STATE: Mutex<State> = Mutex::new(State {
@@ -118,6 +167,9 @@ static STATE: Mutex<State> = Mutex::new(State {
     applied: false,
     sample_at: None,
     sample_pos: [0.0; 3],
+    rest: None,
+    car_prev: None,
+    car_speed: 0.0,
 });
 
 /// While riding, twice a second: the title's own camera (before the
@@ -150,6 +202,43 @@ fn sample(state: &mut State, own: &Frame, weight: f32) {
         weight,
         "camera: drive sample (the title's own camera)"
     );
+}
+
+/// Holds the camera `m`'s angle above the vehicle at what it was when the
+/// vehicle was slow, more the faster it goes. Whether it moved the camera.
+fn steady_hold(state: &mut State, m: &mut offsets::Matrix) -> bool {
+    let position = [m[12], m[13], m[14]];
+    let Some((car, _)) = vehicle::car_pose(position) else {
+        state.car_prev = None;
+        return false;
+    };
+    let now = Instant::now();
+    match state.car_prev.replace((now, car)) {
+        Some((at, was)) => {
+            let seconds = now.duration_since(at).as_secs_f32();
+            if seconds > 0.004 {
+                let d = [car[0] - was[0], car[1] - was[1], car[2] - was[2]];
+                let speed = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt() / seconds;
+                state.car_speed += (speed - state.car_speed) * 0.25;
+            }
+        }
+        None => state.car_speed = 0.0,
+    }
+    let Some(angle) = steady::elevation(position, car) else {
+        return false;
+    };
+    if state.car_speed < REST_SPEED {
+        state.rest = Some(angle);
+        return false;
+    }
+    let rest = *state.rest.get_or_insert(angle);
+    let weight = ((state.car_speed - REST_SPEED) / REST_SPEED).clamp(0.0, 1.0);
+    steady::hold(m, car, rest, weight)
+}
+
+/// Riding in a vehicle in a view we change (not first person, a cutscene or a menu).
+fn riding_now() -> bool {
+    !cut() && matches!(vehicle::seat(), Seat::Driver | Seat::Passenger)
 }
 
 fn same(a: &Frame, b: &Frame) -> bool {
@@ -265,19 +354,34 @@ unsafe fn adjust_source(frame: usize) {
         }
     };
     let camera = offsets::is_camera(&input.0);
-    if weight < NEGLIGIBLE || !camera {
+    if camera {
+        publish_view(&input.0);
+    }
+    let mut made = input;
+    let mut changed = false;
+    if camera {
+        if STEADY.load(Ordering::Relaxed) && riding_now() {
+            changed |= steady_hold(&mut state, &mut made.0);
+        } else {
+            state.car_prev = None;
+            state.rest = None;
+            state.car_speed = 0.0;
+        }
+        if weight >= NEGLIGIBLE {
+            offsets::apply(&mut made.0, offsets, weight);
+            made.1 = offsets::zoomed(input.1, offsets.zoom, weight);
+            changed = true;
+        }
+    } else if weight >= NEGLIGIBLE && !state.warned {
+        state.warned = true;
+        tracing::warn!(matrix = ?input.0, "camera: the source frame is not a camera matrix, left alone");
+    }
+    if !changed {
         if ours {
             put(&input);
         }
-        if !camera && weight >= NEGLIGIBLE && !state.warned {
-            state.warned = true;
-            tracing::warn!(matrix = ?input.0, "camera: the source frame is not a camera matrix, left alone");
-        }
         return;
     }
-    let mut matrix = input.0;
-    offsets::apply(&mut matrix, offsets, weight);
-    let made: Frame = (matrix, offsets::zoomed(input.1, offsets.zoom, weight));
     put(&made);
     state.out = Some(made);
     state.applied = true;

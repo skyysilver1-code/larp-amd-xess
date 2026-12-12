@@ -309,7 +309,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         }
         // The levels down, 0 to 2 (0 or 1 for a switch), or one of the
         // option's own values.
-        Target::TextureDetail | Target::FirstPerson => match text.trim() {
+        Target::TextureDetail | Target::FirstPerson | Target::CameraSteady => match text.trim() {
             "0" => Some(0.0),
             "1" => Some(1.0),
             "2" if s.target == Target::TextureDetail => Some(2.0),
@@ -372,6 +372,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::CameraHeight => crate::camera::set(crate::camera::Field::Height, value),
         Target::CameraPitch => crate::camera::set(crate::camera::Field::Pitch, value),
         Target::CameraZoom => crate::camera::set(crate::camera::Field::Zoom, value),
+        Target::CameraSteady => crate::camera::set_steady(value == Some(1.0)),
         Target::Language => {
             const LANG_TAGS: [&str; 11] =
                 ["en", "de", "fr", "pl", "tr", "zh-CN", "zh-TW", "es", "pt-BR", "ru", "it"];
@@ -432,6 +433,7 @@ fn ours_status(target: Target) -> String {
         | Target::CameraHeight
         | Target::CameraPitch
         | Target::CameraZoom
+        | Target::CameraSteady
         | Target::Field { .. }
         | Target::OutputSize { .. } => String::new(),
     }
@@ -1011,6 +1013,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::CameraHeight
             | Target::CameraPitch
             | Target::CameraZoom
+            | Target::CameraSteady
             | Target::Language => None,
         }
     }
@@ -1062,6 +1065,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::CameraHeight
             | Target::CameraPitch
             | Target::CameraZoom
+            | Target::CameraSteady
             | Target::Language => {}
         }
     }

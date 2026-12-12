@@ -9,7 +9,7 @@ permissions:
   contents: write
 
 env:
-  TAG: v1.3.0-amd-xess.15
+  TAG: v1.3.0-amd-xess.17
 
 jobs:
   build:

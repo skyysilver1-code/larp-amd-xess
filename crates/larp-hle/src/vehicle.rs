@@ -111,11 +111,23 @@ fn now_us() -> u64 {
     START.elapsed().as_micros() as u64 + 1
 }
 
-/// A recenter under way: when it began, and the heading and pitch the
-/// camera had then (taken at the first auto-center update).
+/// A recenter under way: the camera is sent to look where the vehicle's
+/// nose points, in passes (the first by a guess of which way a heading
+/// turns the camera, the next ones by what the last did).
 struct Recentering {
     began_us: u64,
+    pass_began_us: u64,
+    /// The heading and pitch the pass began from (taken at its first
+    /// auto-center update), and the ones it is going to.
     from: Option<(f32, f32)>,
+    to: (f32, f32),
+    pass: u8,
+    /// Which way a heading turns the camera: +1 counter-clockwise (seen from
+    /// above) or -1.
+    sign: f32,
+    /// How far the camera had to turn at the start of the pass; `NAN` when
+    /// the vehicle's direction is not known and the camera is sent to 0.
+    error: f32,
 }
 
 static RECENTERING: Mutex<Option<Recentering>> = Mutex::new(None);
@@ -145,8 +157,15 @@ pub fn watch_recenter_button(down: bool) {
     {
         return;
     }
-    *RECENTERING.lock().unwrap_or_else(PoisonError::into_inner) =
-        Some(Recentering { began_us: now, from: None });
+    *RECENTERING.lock().unwrap_or_else(PoisonError::into_inner) = Some(Recentering {
+        began_us: now,
+        pass_began_us: now,
+        from: None,
+        to: (0.0, 0.0),
+        pass: 0,
+        sign: 1.0,
+        error: f32::NAN,
+    });
     tracing::debug!("vehicle controls: camera recenter asked (tap of the right stick)");
 }
 
@@ -163,6 +182,16 @@ fn recentering() -> bool {
     }
 }
 
+/// How far (radians) the camera has to turn to look where the vehicle's
+/// nose points; `None` when either is not known.
+fn steering_error() -> Option<f32> {
+    let (position, forward) = crate::camera::own_view()?;
+    let camera = recenter::yaw([forward[0], forward[1]])?;
+    let (_, nose) = car_pose(position)?;
+    let car = recenter::yaw([nose[0], nose[1]])?;
+    Some(recenter::error(car, camera))
+}
+
 /// The recenter's heading and pitch for this update, given the camera's own
 /// `(h, p)`; clears it when it is done.
 fn recentered(h: f32, p: f32) -> (f32, f32) {
@@ -170,16 +199,230 @@ fn recentered(h: f32, p: f32) -> (f32, f32) {
     let Some(r) = under_way.as_mut() else {
         return (h, p);
     };
-    let from = *r.from.get_or_insert_with(|| {
-        tracing::info!(heading = h, pitch = p, "vehicle controls: camera recenter from");
-        (h, p)
-    });
-    let elapsed = now_us().saturating_sub(r.began_us) as f32 / 1.0e6;
-    let (now, done) = recenter::at(from, elapsed);
-    if done {
-        *under_way = None;
+    let now = now_us();
+    if r.from.is_none() {
+        r.from = Some((h, p));
+        r.pass_began_us = now;
+        match steering_error() {
+            Some(error) => {
+                r.error = error;
+                r.to = (recenter::heading_for(h, error, r.sign), 0.0);
+                tracing::info!(heading = h, pitch = p, error, sign = r.sign, "vehicle controls: camera recenter from, turning to the vehicle's nose");
+            }
+            None => {
+                r.error = f32::NAN;
+                r.to = (0.0, 0.0);
+                tracing::info!(heading = h, pitch = p, "vehicle controls: camera recenter from, the vehicle's direction is not known so to 0");
+            }
+        }
     }
-    now
+    let from = r.from.unwrap_or((h, p));
+    let elapsed = now.saturating_sub(r.pass_began_us) as f32 / 1.0e6;
+    let (value, arrived) = recenter::at(from, r.to, elapsed);
+    if !arrived {
+        return value;
+    }
+    let to = r.to;
+    // Held where it was sent while the camera follows, then looked at again.
+    if elapsed < recenter::SETTLE_SECONDS + recenter::SECONDS {
+        return to;
+    }
+    if r.error.is_nan() || r.pass >= recenter::MAX_PASSES {
+        *under_way = None;
+        return to;
+    }
+    match steering_error() {
+        Some(after) if after.abs() > recenter::GOOD_ENOUGH => {
+            if recenter::sign_was_wrong(r.error, after) {
+                r.sign = -r.sign;
+            }
+            tracing::info!(before = r.error, after, sign = r.sign, pass = r.pass + 1, "vehicle controls: camera recenter, another pass");
+            r.pass += 1;
+            r.error = after;
+            r.from = Some(to);
+            r.to = (recenter::heading_for(to.0, after, r.sign), 0.0);
+            r.pass_began_us = now;
+        }
+        left => {
+            tracing::info!(left = ?left, "vehicle controls: camera recenter done");
+            *under_way = None;
+        }
+    }
+    to
+}
+
+/// Where the vehicle's transform lies in its memory: the rows right,
+/// forward, up and position of it, found by looking (`find_transform`), as
+/// the title's layout is not otherwise known.
+#[derive(Clone, Copy, Debug)]
+struct Layout {
+    /// The offset in the vehicle of a pointer to the rows, or `None` when
+    /// they are in the vehicle itself.
+    via: Option<u64>,
+    /// The offset of the rows from there.
+    at: u64,
+}
+
+/// The vehicle the layout was found for.
+static LAYOUT: Mutex<Option<(u64, Layout)>> = Mutex::new(None);
+/// A search that found nothing is not made again before this, `now_us()`.
+static SCAN_AFTER_US: AtomicU64 = AtomicU64::new(0);
+/// The vehicle's transform is taken within this of the camera, metres.
+const TRANSFORM_WITHIN: f32 = 30.0;
+/// How far into the vehicle, and how many bytes of pointers, are looked at.
+const SCAN_BYTES: u64 = 0x400;
+const SCAN_POINTERS: u64 = 0x200;
+
+fn plausible(addr: u64) -> bool {
+    addr >= 0x1_0000 && (addr >> 47) == 0
+}
+
+/// Whether `len` bytes at `at` can be read.
+fn readable(at: u64, len: u64) -> bool {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery};
+    // SAFETY: MEMORY_BASIC_INFORMATION is plain data.
+    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: queries the process's own address space into `info`.
+    let known = unsafe { VirtualQuery(at as *const std::ffi::c_void, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) } != 0;
+    known
+        && info.State == MEM_COMMIT
+        && info.Protect & (PAGE_NOACCESS | PAGE_GUARD) == 0
+        && at.saturating_add(len) <= (info.BaseAddress as u64).saturating_add(info.RegionSize as u64)
+}
+
+/// The sixteen floats at `addr`, if they can be read.
+unsafe fn read_rows(addr: u64) -> Option<recenter::Rows> {
+    if !plausible(addr) || !readable(addr, 64) {
+        return None;
+    }
+    // SAFETY: readable, checked just above.
+    Some(unsafe { (addr as *const recenter::Rows).read_unaligned() })
+}
+
+/// The rows at `layout` in the vehicle `veh`.
+unsafe fn rows_at(veh: u64, layout: Layout) -> Option<recenter::Rows> {
+    let from = match layout.via {
+        None => veh,
+        Some(via) => {
+            if !readable(veh + via, 8) {
+                return None;
+            }
+            // SAFETY: readable, checked just above.
+            let pointer = unsafe { ((veh + via) as *const u64).read_unaligned() };
+            if !plausible(pointer) {
+                return None;
+            }
+            pointer
+        }
+    };
+    // SAFETY: as `read_rows`.
+    unsafe { read_rows(from + layout.at) }
+}
+
+/// Looks for the vehicle's transform in its memory, in it and one pointer
+/// away: the rows that are a transform of something within
+/// [`TRANSFORM_WITHIN`] of `near`, the nearest of them.
+unsafe fn find_transform(veh: u64, near: [f32; 3]) -> Option<(Layout, recenter::Rows)> {
+    let mut best: Option<(f32, Layout, recenter::Rows)> = None;
+    let mut consider = |layout: Layout, rows: recenter::Rows| {
+        if recenter::is_transform(&rows, near, TRANSFORM_WITHIN) {
+            let d = recenter::distance(&rows, near);
+            if best.as_ref().is_none_or(|(nearest, _, _)| d < *nearest) {
+                best = Some((d, layout, rows));
+            }
+        }
+    };
+    for at in (0..SCAN_BYTES).step_by(0x10) {
+        // SAFETY: as `read_rows`.
+        if let Some(rows) = unsafe { read_rows(veh + at) } {
+            consider(Layout { via: None, at }, rows);
+        }
+    }
+    for via in (0..SCAN_POINTERS).step_by(8) {
+        if !readable(veh + via, 8) {
+            continue;
+        }
+        // SAFETY: readable, checked just above.
+        let pointer = unsafe { ((veh + via) as *const u64).read_unaligned() };
+        if pointer == veh || !plausible(pointer) {
+            continue;
+        }
+        for at in (0..0x80u64).step_by(0x10) {
+            // SAFETY: as `read_rows`.
+            if let Some(rows) = unsafe { read_rows(pointer + at) } {
+                consider(Layout { via: Some(via), at }, rows);
+            }
+        }
+    }
+    best.map(|(_, layout, rows)| (layout, rows))
+}
+
+/// The vehicle the local player rides in.
+///
+/// # Safety
+/// `base` is the mapped 1.0.2.1 image.
+unsafe fn local_vehicle(base: usize) -> Option<u64> {
+    if !in_play(base) {
+        return None;
+    }
+    // SAFETY: the image's local player, each pointer checked before use.
+    unsafe {
+        let player = ((base + LOCAL_PLAYER) as *const u64).read_unaligned();
+        if !ptr_ok(player) {
+            return None;
+        }
+        let handle = ((player + 0x9c) as *const u32).read_unaligned();
+        vehicle_ped_is_in(base, player, handle)
+    }
+}
+
+/// Where the vehicle the player rides in is and which way its nose points
+/// (a level-ish direction), taken from its transform in memory; `near` is
+/// where the camera is, to tell the transform from the vehicle's other
+/// matrices. `None` when it is not found.
+pub fn car_pose(near: [f32; 3]) -> Option<([f32; 3], [f32; 3])> {
+    let base = BASE.load(Ordering::Acquire);
+    if base == 0 {
+        return None;
+    }
+    // SAFETY: the 1.0.2.1 image, once a reader has told us of it.
+    let veh = unsafe { local_vehicle(base) }?;
+    let pose = |rows: &recenter::Rows| ([rows[3][0], rows[3][1], rows[3][2]], [rows[1][0], rows[1][1], rows[1][2]]);
+    let mut cache = LAYOUT.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some((was, layout)) = *cache
+        && was == veh
+    {
+        // SAFETY: as `read_rows`.
+        if let Some(rows) = unsafe { rows_at(veh, layout) }
+            && recenter::is_transform(&rows, near, TRANSFORM_WITHIN)
+        {
+            return Some(pose(&rows));
+        }
+    }
+    let now = now_us();
+    if now < SCAN_AFTER_US.load(Ordering::Relaxed) {
+        return None;
+    }
+    // SAFETY: as `read_rows`.
+    match unsafe { find_transform(veh, near) } {
+        Some((layout, rows)) => {
+            tracing::info!(
+                ?layout,
+                distance = recenter::distance(&rows, near),
+                forward = ?&rows[1][0..3],
+                right = ?&rows[0][0..3],
+                position = ?&rows[3][0..3],
+                "vehicle controls: the vehicle's transform found"
+            );
+            *cache = Some((veh, layout));
+            Some(pose(&rows))
+        }
+        None => {
+            SCAN_AFTER_US.store(now + 2_000_000, Ordering::Relaxed);
+            tracing::warn!("vehicle controls: the vehicle's transform was not found in its memory");
+            None
+        }
+    }
 }
 
 /// Records live mouse motion for `vehicle_auto_center = auto` (1.5 s hold).

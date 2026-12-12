@@ -65,6 +65,7 @@ pub enum Target {
     CameraHeight,
     CameraPitch,
     CameraZoom,
+    CameraSteady,
     /// Display language for the layer's menu, overlay and advisor
     /// (`larp_core::i18n`): index into `LANGUAGE_TAGS`, or `None` for auto.
     Language,
@@ -99,6 +100,7 @@ impl Target {
             Target::CameraHeight => Some("0 m, the title's own"),
             Target::CameraPitch => Some("0 degrees, the title's own"),
             Target::CameraZoom => Some("1, the title's own"),
+            Target::CameraSteady => Some("off"),
         }
     }
 
@@ -124,6 +126,7 @@ impl Target {
             | Target::CameraHeight
             | Target::CameraPitch
             | Target::CameraZoom
+            | Target::CameraSteady
             | Target::Language => false,
         }
     }
@@ -618,6 +621,16 @@ pub const SETTINGS: &[Setting] = &[
             c("2", 2.0),
             c("2.5", 2.5),
         ],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "vehicle_cam_steady",
+        page: Page::Picture,
+        label: "Vehicle camera: hold height at speed",
+        about: "Keeps the third-person camera's angle above the car as it is when you are slow or stopped, so speed no longer lifts or lowers it (the look up and down is held while the car moves). Game build 1.0.2.1 only.",
+        target: Target::CameraSteady,
+        choices: SWITCH,
         when: When::Now,
         env: None,
     },

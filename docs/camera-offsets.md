@@ -32,14 +32,29 @@ says `not hooked`, only the viewport follows the offsets.
 
 While you ride in a vehicle (driver or passenger, third person), a quick tap of
 the right stick press (R3, or the key or middle click that sends it, `C` by
-default) eases the follow camera's heading and pitch back to straight behind
-the vehicle in about a quarter of a second. Holding it is the title's own look
+default) turns the follow camera, in about a quarter of a second, to look where
+the vehicle's nose points. The vehicle's direction is read from its transform
+in memory, which is searched for by what a transform looks like (the log says
+`the vehicle's transform found`); it then checks where the camera ended up and
+corrects once or twice if it is not on the nose (and tries the other way round
+if the first turn went the wrong way). If the transform is not found it sends
+the camera to heading 0 as before. Holding it is the title's own look
 behind and nothing else happens. Your distance, height, pitch and zoom stay.
 It does nothing on foot, in an aircraft, in first person or in a cutscene.
 
-`play.log.err` logs `vehicle controls: camera recenter from` with the heading
-and pitch the camera had; send that line if the camera ends anywhere but
-behind the vehicle.
+`play.log` logs `vehicle controls: camera recenter from` with the heading,
+pitch and error, and `another pass` / `done` lines after it; send them if the
+camera ends anywhere but behind the vehicle.
+
+## Hold height at speed (F10, Picture)
+
+`vehicle_cam_steady`, off by default. While the vehicle is slow or stopped the
+camera's angle above it is tracked as you set it; as it speeds up (1.5 to 3 m/s
+and above) the camera is turned about the vehicle to keep that angle, so speed
+no longer lifts or lowers it. Looking up and down is held while the vehicle
+moves. It is applied before the distance, height, pitch and zoom options.
+Experimental: it needs the vehicle's transform (see above) and holds the angle
+above the vehicle's origin.
 
 ## Drive sample (diagnostic)
 
