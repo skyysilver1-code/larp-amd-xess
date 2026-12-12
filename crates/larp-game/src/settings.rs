@@ -59,6 +59,12 @@ pub enum Target {
     /// The title's first-person view (`larp_hle::firstperson`): 0 off,
     /// 1 on.
     FirstPerson,
+    /// The third-person camera in a vehicle (`larp_hle::camera`): metres
+    /// back, metres up, degrees down, and a zoom factor.
+    CameraDistance,
+    CameraHeight,
+    CameraPitch,
+    CameraZoom,
     /// Display language for the layer's menu, overlay and advisor
     /// (`larp_core::i18n`): index into `LANGUAGE_TAGS`, or `None` for auto.
     Language,
@@ -89,6 +95,10 @@ impl Target {
             Target::NvapiCvv => Some("off"),
             Target::Language => Some("auto"),
             Target::FirstPerson => Some("off"),
+            Target::CameraDistance => Some("0 m, the title's own"),
+            Target::CameraHeight => Some("0 m, the title's own"),
+            Target::CameraPitch => Some("0 degrees, the title's own"),
+            Target::CameraZoom => Some("1, the title's own"),
         }
     }
 
@@ -110,6 +120,10 @@ impl Target {
             | Target::TextureDetail
             | Target::NvapiCvv
             | Target::FirstPerson
+            | Target::CameraDistance
+            | Target::CameraHeight
+            | Target::CameraPitch
+            | Target::CameraZoom
             | Target::Language => false,
         }
     }
@@ -473,6 +487,90 @@ pub const SETTINGS: &[Setting] = &[
         choices: SWITCH,
         when: When::Now,
         env: Some("LARP_FIRST_PERSON"),
+    },
+    Setting {
+        key: "vehicle_cam_distance",
+        page: Page::Picture,
+        label: "Vehicle camera: distance",
+        about: "Metres the third-person camera moves back while you ride in a vehicle (negative: closer). Not in first-person views or cutscenes. Game build 1.0.2.1 only.",
+        target: Target::CameraDistance,
+        choices: &[
+            c("-2", -2.0),
+            c("-1", -1.0),
+            c("0.5", 0.5),
+            c("1", 1.0),
+            c("1.5", 1.5),
+            c("2", 2.0),
+            c("3", 3.0),
+            c("4", 4.0),
+            c("5", 5.0),
+            c("7", 7.0),
+            c("10", 10.0),
+            c("15", 15.0),
+        ],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "vehicle_cam_height",
+        page: Page::Picture,
+        label: "Vehicle camera: height",
+        about: "Metres the third-person camera moves up while you ride in a vehicle (negative: lower). Not in first-person views or cutscenes. Game build 1.0.2.1 only.",
+        target: Target::CameraHeight,
+        choices: &[
+            c("-1", -1.0),
+            c("-0.5", -0.5),
+            c("0.5", 0.5),
+            c("1", 1.0),
+            c("1.5", 1.5),
+            c("2", 2.0),
+            c("3", 3.0),
+            c("4", 4.0),
+            c("5", 5.0),
+        ],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "vehicle_cam_pitch",
+        page: Page::Picture,
+        label: "Vehicle camera: pitch",
+        about: "Degrees the third-person view tilts down while you ride in a vehicle (negative: up). Not in first-person views or cutscenes. Game build 1.0.2.1 only. If it tilts the wrong way, use the other sign.",
+        target: Target::CameraPitch,
+        choices: &[
+            c("-10", -10.0),
+            c("-6", -6.0),
+            c("-4", -4.0),
+            c("-2", -2.0),
+            c("2", 2.0),
+            c("4", 4.0),
+            c("6", 6.0),
+            c("8", 8.0),
+            c("10", 10.0),
+            c("15", 15.0),
+            c("20", 20.0),
+        ],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "vehicle_cam_zoom",
+        page: Page::Picture,
+        label: "Vehicle camera: zoom",
+        about: "Zoom of the third-person camera while you ride in a vehicle: above 1 narrows the view (closer), below 1 widens it. Not in first-person views or cutscenes. Game build 1.0.2.1 only.",
+        target: Target::CameraZoom,
+        choices: &[
+            c("0.8", 0.8),
+            c("0.9", 0.9),
+            c("1.1", 1.1),
+            c("1.2", 1.2),
+            c("1.3", 1.3),
+            c("1.5", 1.5),
+            c("1.75", 1.75),
+            c("2", 2.0),
+        ],
+        when: When::Now,
+        env: None,
     },
     Setting {
         key: "scaling_mode",

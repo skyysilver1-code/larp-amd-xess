@@ -1,7 +1,6 @@
 //! Default third-person camera offsets while the player rides in a vehicle,
-//! build 1.0.2.1 only: distance, height, pitch and zoom, set in
-//! `camera.ini` beside `options.ini` (made on the first start, read again
-//! about twice a second so it can be tuned in play).
+//! build 1.0.2.1 only: distance, height, pitch and zoom, four options of the
+//! F10 menu (Controls, Camera) and of `settings.ini`.
 //!
 //! The title keeps the frame of the camera it renders (the matrix, its rows
 //! right, up, back and position, then at `+0x50` the vertical field of
@@ -18,9 +17,9 @@
 
 mod offsets;
 
-use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, PoisonError};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::Instant;
 
 use larp_loader::callhook::{self, Regs};
 
@@ -42,16 +41,42 @@ const FIRST_PERSON_MODE: u32 = 2;
 
 /// The time constant of the ease into the view or out of a seat.
 const EASE_SECONDS: f32 = 0.25;
-/// How often the file's time is looked at.
-const CHECK_EVERY: Duration = Duration::from_millis(500);
 /// Below this weight nothing is changed.
 const NEGLIGIBLE: f32 = 0.0005;
 
+/// The options, as `f32` bits: distance, height, pitch, zoom (the title's
+/// own is 0, 0, 0, 1).
+static VALUES: [AtomicU32; 4] = [
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(1.0_f32.to_bits()),
+];
+
+/// An option of the menu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Field {
+    Distance = 0,
+    Height = 1,
+    Pitch = 2,
+    Zoom = 3,
+}
+
+/// The option's value (`crate::settings`); `None` the title's own.
+pub fn set(field: Field, value: Option<f64>) {
+    let own = if field == Field::Zoom { 1.0 } else { 0.0 };
+    let bits = value.map_or(own, |v| v as f32).to_bits();
+    if VALUES[field as usize].swap(bits, Ordering::Relaxed) != bits {
+        tracing::info!(?field, value = f32::from_bits(bits), "camera: option changed");
+    }
+}
+
+fn current() -> Offsets {
+    let get = |field: Field| f32::from_bits(VALUES[field as usize].load(Ordering::Relaxed));
+    Offsets::new(get(Field::Distance), get(Field::Height), get(Field::Pitch), get(Field::Zoom))
+}
+
 struct State {
-    path: Option<PathBuf>,
-    stamp: Option<SystemTime>,
-    checked: Option<Instant>,
-    offsets: Offsets,
     /// How much of the offsets is in play, 0 to 1.
     weight: f32,
     at: Option<Instant>,
@@ -61,66 +86,7 @@ struct State {
     warned: bool,
 }
 
-static STATE: Mutex<State> = Mutex::new(State {
-    path: None,
-    stamp: None,
-    checked: None,
-    offsets: Offsets::NONE,
-    weight: 0.0,
-    at: None,
-    logged: false,
-    warned: false,
-});
-
-/// The folder that holds `camera.ini`: the Larp folder (the parent of `bin`,
-/// where `controls.ini` and `options.ini` are), else the folder of the exe.
-fn ini_path() -> PathBuf {
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(bin) = exe.parent()
-    {
-        if bin.file_name().is_some_and(|n| n.eq_ignore_ascii_case("bin"))
-            && let Some(root) = bin.parent()
-        {
-            return root.join("camera.ini");
-        }
-        return bin.join("camera.ini");
-    }
-    PathBuf::from("camera.ini")
-}
-
-fn modified(path: &Path) -> Option<SystemTime> {
-    std::fs::metadata(path).and_then(|m| m.modified()).ok()
-}
-
-/// Reads the file again when its time changed (at most every
-/// [`CHECK_EVERY`]), and says what it asks for.
-fn refresh(state: &mut State, now: Instant) {
-    if state.checked.is_some_and(|at| now.duration_since(at) < CHECK_EVERY) {
-        return;
-    }
-    state.checked = Some(now);
-    let Some(path) = state.path.clone() else { return };
-    let stamp = modified(&path);
-    if stamp == state.stamp {
-        return;
-    }
-    state.stamp = stamp;
-    let offsets = match std::fs::read_to_string(&path) {
-        Ok(text) => offsets::parse(&text),
-        Err(_) => Offsets::NONE,
-    };
-    if offsets != state.offsets {
-        tracing::info!(
-            distance = offsets.distance,
-            height = offsets.height,
-            pitch = offsets.pitch,
-            zoom = offsets.zoom,
-            "camera: {} read",
-            path.display()
-        );
-    }
-    state.offsets = offsets;
-}
+static STATE: Mutex<State> = Mutex::new(State { weight: 0.0, at: None, logged: false, warned: false });
 
 /// The title is not showing a view we change at all, so the offsets leave
 /// at once rather than ease: a cutscene or cinematic camera, a menu or
@@ -140,9 +106,8 @@ fn cut() -> bool {
 unsafe fn adjust(frame: usize) {
     let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
     let now = Instant::now();
-    refresh(&mut state, now);
     let seconds = state.at.replace(now).map_or(0.0, |was| now.duration_since(was).as_secs_f32());
-    let offsets = state.offsets;
+    let offsets = current();
     if cut() {
         state.weight = 0.0;
     } else {
@@ -206,35 +171,23 @@ unsafe extern "C" fn making_viewport(regs: *mut Regs) {
     let _ = std::panic::catch_unwind(|| unsafe { adjust(frame) });
 }
 
-/// Makes `camera.ini` if there is none, and redirects the call that makes
-/// the main viewport, if the image is build 1.0.2.1 (`blake3_hex`).
+/// Redirects the call that makes the main viewport, if the image is build
+/// 1.0.2.1 (`blake3_hex`).
 ///
 /// # Safety
 /// `base` is the mapped title image and no title thread runs yet.
 pub unsafe fn install(blake3_hex: &str, base: usize) {
     if !blake3_hex.to_ascii_lowercase().starts_with(BUILD_1_0_2_1) {
-        tracing::warn!("camera: not for this build, camera.ini does nothing");
+        tracing::warn!("camera: not for this build, the vehicle camera options do nothing");
         return;
-    }
-    let path = ini_path();
-    if !path.exists() {
-        match std::fs::write(&path, offsets::TEMPLATE) {
-            Ok(()) => tracing::info!("camera: {} made (all off)", path.display()),
-            Err(e) => tracing::warn!(error = %e, "camera: {} not made", path.display()),
-        }
-    }
-    {
-        let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
-        state.path = Some(path);
-        refresh(&mut state, Instant::now());
     }
     // SAFETY: the caller's promise; the bytes are checked to be that call first.
     match unsafe { callhook::redirect_call(base + VIEWPORT_CALL_SITE, base + VIEWPORT_FROM_FRAME, making_viewport) } {
         Ok(()) => {
             // SAFETY: the caller's image, of the build checked above.
             unsafe { vehicle::know_image(base) };
-            tracing::info!("camera: hook installed (camera.ini)");
+            tracing::info!("camera: hook installed (F10, Controls, Camera)");
         }
-        Err(e) => tracing::warn!(error = %e, "camera: not hooked, camera.ini does nothing"),
+        Err(e) => tracing::warn!(error = %e, "camera: not hooked, the vehicle camera options do nothing"),
     }
 }

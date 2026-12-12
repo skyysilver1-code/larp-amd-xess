@@ -1,8 +1,8 @@
-//! The arithmetic of the vehicle camera offsets: the `camera.ini` text, and
-//! what the offsets do to a camera frame's matrix and field of view. Plain
-//! numbers only, so it is tested on its own (`super` does the hooking).
+//! The arithmetic of the vehicle camera offsets: what they do to a camera
+//! frame's matrix and field of view. Plain numbers only, so it is tested on
+//! its own (`super` does the hooking).
 
-/// The ranges `camera.ini` is held to, so a typo cannot throw the view away.
+/// The ranges the offsets are held to, so a bad value cannot throw the view away.
 pub const DISTANCE_RANGE: (f32, f32) = (-5.0, 30.0);
 pub const HEIGHT_RANGE: (f32, f32) = (-5.0, 15.0);
 pub const PITCH_RANGE: (f32, f32) = (-45.0, 45.0);
@@ -30,6 +30,17 @@ impl Offsets {
     /// Everything as the title has it.
     pub const NONE: Offsets = Offsets { distance: 0.0, height: 0.0, pitch: 0.0, zoom: 1.0 };
 
+    /// The four values, each held to its range (a value that is not a
+    /// number is the title's own).
+    pub fn new(distance: f32, height: f32, pitch: f32, zoom: f32) -> Offsets {
+        Offsets {
+            distance: clamped(distance, DISTANCE_RANGE),
+            height: clamped(height, HEIGHT_RANGE),
+            pitch: clamped(pitch, PITCH_RANGE),
+            zoom: if zoom.is_finite() { zoom.clamp(ZOOM_RANGE.0, ZOOM_RANGE.1) } else { 1.0 },
+        }
+    }
+
     pub fn is_none(&self) -> bool {
         *self == Self::NONE
     }
@@ -43,28 +54,6 @@ impl Default for Offsets {
 
 fn clamped(value: f32, (low, high): (f32, f32)) -> f32 {
     if value.is_finite() { value.clamp(low, high) } else { 0.0 }
-}
-
-/// The offsets in the text of a `camera.ini`: `key = value` lines, `;` or
-/// `#` starting a comment, keys in any case. A line that is not understood,
-/// or has no number, is left out (the title's value stays).
-pub fn parse(text: &str) -> Offsets {
-    let mut o = Offsets::NONE;
-    for line in text.lines() {
-        let line = line.split([';', '#']).next().unwrap_or("").trim();
-        let Some((key, value)) = line.split_once('=') else { continue };
-        let Ok(value) = value.trim().parse::<f32>() else { continue };
-        match key.trim().to_ascii_lowercase().as_str() {
-            "vehicle_distance" => o.distance = clamped(value, DISTANCE_RANGE),
-            "vehicle_height" => o.height = clamped(value, HEIGHT_RANGE),
-            "vehicle_pitch" => o.pitch = clamped(value, PITCH_RANGE),
-            "vehicle_zoom" => {
-                o.zoom = if value.is_finite() { value.clamp(ZOOM_RANGE.0, ZOOM_RANGE.1) } else { 1.0 };
-            }
-            _ => {}
-        }
-    }
-    o
 }
 
 /// A camera frame's matrix: sixteen floats, the rows right, up, back and
@@ -146,30 +135,6 @@ pub fn zoomed(fov: f32, zoom: f32, weight: f32) -> f32 {
     made.to_degrees().clamp(NARROWEST_VERTICAL, WIDEST_VERTICAL)
 }
 
-/// The text a new `camera.ini` starts with.
-pub const TEMPLATE: &str = "\
-; Default third-person camera offsets while you ride in a vehicle (driver or
-; passenger), LarpCity game build 1.0.2.1 only. 0 (zoom 1) leaves the title's
-; own camera. The file is read again about twice a second while the game
-; runs: edit it, save, and watch the view change.
-; The title's first-person views (hood, bumper, F7) and its cinematic cameras
-; are left alone. The offsets are in the camera's own axes, so they follow
-; the view whichever way you face.
-
-; Metres the camera moves back (negative: closer). Range -5 to 30.
-vehicle_distance = 0
-
-; Metres the camera moves up (negative: lower). Range -5 to 15.
-vehicle_height = 0
-
-; Degrees the view tilts down (negative: up). Range -45 to 45.
-; If it tilts the wrong way on your build, use the opposite sign.
-vehicle_pitch = 0
-
-; Zoom: above 1 narrows the view (closer), below 1 widens it. Range 0.5 to 3.
-vehicle_zoom = 1
-";
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -193,8 +158,7 @@ mod tests {
     #[test]
     fn nothing_asked_changes_nothing() {
         assert!(Offsets::default().is_none());
-        assert_eq!(parse(""), Offsets::NONE);
-        assert_eq!(parse(TEMPLATE), Offsets::NONE);
+        assert_eq!(Offsets::new(0.0, 0.0, 0.0, 1.0), Offsets::NONE);
         let mut m = camera();
         apply(&mut m, Offsets::NONE, 1.0);
         assert_eq!(m, camera());
@@ -202,13 +166,11 @@ mod tests {
     }
 
     #[test]
-    fn the_ini_text_is_read_clamped_and_forgiving() {
-        let o = parse("Vehicle_Distance = 3.5 ; back\n# note\nvehicle_height=1\nvehicle_pitch = -4\nvehicle_zoom = 1.25\nbogus = 9\nvehicle_zoom_x");
-        assert_eq!(o, Offsets { distance: 3.5, height: 1.0, pitch: -4.0, zoom: 1.25 });
-        let wild = parse("vehicle_distance = 999\nvehicle_height = -999\nvehicle_pitch = 400\nvehicle_zoom = 99");
-        assert_eq!(wild, Offsets { distance: 30.0, height: -5.0, pitch: 45.0, zoom: 3.0 });
-        // A line with no number leaves the title's value; nan and inf are not numbers we take.
-        assert_eq!(parse("vehicle_distance = abc\nvehicle_height = nan\nvehicle_zoom = inf"), Offsets::NONE);
+    fn values_are_held_to_their_ranges_and_a_non_number_is_the_titles() {
+        assert_eq!(Offsets::new(3.5, 1.0, -4.0, 1.25), Offsets { distance: 3.5, height: 1.0, pitch: -4.0, zoom: 1.25 });
+        assert_eq!(Offsets::new(999.0, -999.0, 400.0, 99.0), Offsets { distance: 30.0, height: -5.0, pitch: 45.0, zoom: 3.0 });
+        assert_eq!(Offsets::new(-999.0, 999.0, -400.0, 0.0), Offsets { distance: -5.0, height: 15.0, pitch: -45.0, zoom: 0.5 });
+        assert_eq!(Offsets::new(f32::NAN, f32::INFINITY, f32::NEG_INFINITY, f32::NAN), Offsets::NONE);
     }
 
     #[test]
