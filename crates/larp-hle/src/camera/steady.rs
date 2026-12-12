@@ -61,6 +61,25 @@ pub fn absolute(m: &Matrix, rel: V3) -> V3 {
     add(add(add(position, right), ahead), up)
 }
 
+/// How far (radians, up positive) the camera `m` looks over the line to
+/// `pivot`: 0 when it looks straight at it. What the game's own camera
+/// changes with speed is this tilt, more than where the camera is.
+pub fn aim(m: &Matrix, pivot: V3) -> Option<f32> {
+    let over = elevation([m[12], m[13], m[14]], pivot)?;
+    Some(m[6].clamp(-1.0, 1.0).asin() + over)
+}
+
+/// Looks `by` radians up (down when negative) about the camera's own place:
+/// turns the forward and up rows about the right one.
+pub fn pitch(m: &mut Matrix, by: f32) {
+    let (sin, cos) = by.sin_cos();
+    for i in 0..3 {
+        let (forward, up) = (m[4 + i], m[8 + i]);
+        m[4 + i] = forward * cos + up * sin;
+        m[8 + i] = up * cos - forward * sin;
+    }
+}
+
 /// The angle (radians, up positive) the camera at `camera` is over the
 /// level through `pivot`; `None` when it is too near, too far or too
 /// nearly straight over the pivot to be a follow camera's.
@@ -124,6 +143,25 @@ mod tests {
 
     fn at(m: &Matrix) -> V3 {
         [m[12], m[13], m[14]]
+    }
+
+    #[test]
+    fn the_aim_is_how_far_over_the_pivot_it_looks_and_pitch_changes_it() {
+        let mut m = camera();
+        // Level, 2 m over a pivot 6 m ahead: looks about 18.4 degrees over it.
+        let level = aim(&m, PIVOT).unwrap();
+        assert!((level - (2.0f32 / 6.0).atan()).abs() < 1.0e-4, "{level}");
+        // Looking 5 degrees up more.
+        pitch(&mut m, 5.0f32.to_radians());
+        assert!((aim(&m, PIVOT).unwrap() - level - 5.0f32.to_radians()).abs() < 1.0e-4);
+        // Still a rotation: forward and up stay perpendicular unit vectors.
+        let (f, u) = ([m[4], m[5], m[6]], [m[8], m[9], m[10]]);
+        assert!(dot(f, u).abs() < 1.0e-5 && (dot(f, f) - 1.0).abs() < 1.0e-5 && (dot(u, u) - 1.0).abs() < 1.0e-5);
+        // And the camera did not move.
+        assert_eq!(at(&m), at(&camera()));
+        // Turning it back restores it.
+        pitch(&mut m, -5.0f32.to_radians());
+        assert!((aim(&m, PIVOT).unwrap() - level).abs() < 1.0e-4);
     }
 
     #[test]

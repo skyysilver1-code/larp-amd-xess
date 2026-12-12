@@ -201,6 +201,8 @@ struct State {
     /// goes (smoothed), where the vehicle is from it in its own axes
     /// (smoothed), and when it was last logged.
     rest: Option<f32>,
+    /// Likewise how far over the line to the vehicle the camera looks.
+    rest_aim: Option<f32>,
     ramp: f32,
     cam_prev: Option<(Instant, [f32; 3])>,
     speed: f32,
@@ -221,6 +223,7 @@ static STATE: Mutex<State> = Mutex::new(State {
     sample_at: None,
     sample_pos: [0.0; 3],
     rest: None,
+    rest_aim: None,
     ramp: 0.0,
     cam_prev: None,
     speed: 0.0,
@@ -268,6 +271,8 @@ const RAMP_SECONDS: f32 = 0.3;
 /// A held angle further than this (radians, 20 degrees) from the camera's is
 /// not about speed: it is taken as the new one.
 const MOST_HELD_BY: f32 = 0.35;
+/// The look is turned back by no more than this (radians, 15 degrees).
+const MOST_AIMED_BY: f32 = 0.26;
 
 /// Holds the camera `m`'s angle above the vehicle at what it was when the
 /// vehicle was slow, more the faster it goes, and lets go of it while the
@@ -310,10 +315,12 @@ fn steady_hold(state: &mut State, m: &mut offsets::Matrix) -> bool {
         return false;
     };
     let looking = looked_within(LOOK_RELEASE_US);
+    let aimed = steady::aim(m, pivot).unwrap_or(0.0);
     let rest = *state.rest.get_or_insert(angle);
     let letting_go = state.speed < REST_SPEED || looking || (rest - angle).abs() > MOST_HELD_BY;
     if letting_go {
         state.rest = Some(angle);
+        state.rest_aim = Some(aimed);
         state.ramp = 0.0;
     } else {
         state.ramp += (1.0 - state.ramp) * (1.0 - (-seconds / RAMP_SECONDS).exp());
@@ -325,6 +332,8 @@ fn steady_hold(state: &mut State, m: &mut offsets::Matrix) -> bool {
             speed_mps = state.speed,
             angle_degrees = angle.to_degrees(),
             held_degrees = state.rest.unwrap_or(angle).to_degrees(),
+            aim_degrees = aimed.to_degrees(),
+            held_aim_degrees = state.rest_aim.unwrap_or(aimed).to_degrees(),
             looking,
             weight,
             "camera: height hold"
@@ -333,7 +342,17 @@ fn steady_hold(state: &mut State, m: &mut offsets::Matrix) -> bool {
     if letting_go {
         return false;
     }
-    steady::hold(m, pivot, state.rest.unwrap_or(angle), weight)
+    let moved = steady::hold(m, pivot, state.rest.unwrap_or(angle), weight);
+    // Where the camera looks too: the game tilts its view with speed.
+    let Some(now_aimed) = steady::aim(m, pivot) else {
+        return moved;
+    };
+    let by = ((state.rest_aim.unwrap_or(now_aimed) - now_aimed) * weight).clamp(-MOST_AIMED_BY, MOST_AIMED_BY);
+    if by.abs() > 1.0e-4 {
+        steady::pitch(m, by);
+        return true;
+    }
+    moved
 }
 
 /// The way the vehicle drives, from how the camera that follows it moves:
@@ -343,6 +362,11 @@ fn steady_hold(state: &mut State, m: &mut offsets::Matrix) -> bool {
 fn track_travel(state: &mut State, m: &offsets::Matrix) {
     let now = Instant::now();
     let position = [m[12], m[13], m[14]];
+    if crate::vehicle::recentering_now() {
+        // The recenter turns the camera about the vehicle: that is not the way it drives.
+        state.travel_prev = None;
+        return;
+    }
     let Some((at, was)) = state.travel_prev else {
         state.travel_prev = Some((now, position));
         return;
@@ -499,6 +523,7 @@ unsafe fn adjust_source(frame: usize) {
         } else {
             state.cam_prev = None;
             state.rest = None;
+            state.rest_aim = None;
             state.ramp = 0.0;
             state.speed = 0.0;
             state.car_rel = None;

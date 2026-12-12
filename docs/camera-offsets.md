@@ -69,3 +69,9 @@ shows what speed does to the camera's height and tilt.
 - **Recenter and the height hold now use the live vehicle.** The vehicle's memory holds frozen copies of its place (where it spawned or last stopped) that look like its transform. The search now keeps every candidate near the camera and takes the one that went with the camera once it has moved 4 m (and whose nose points the way it went). Until then (the first metres of a drive) the recenter turns the camera to the way the vehicle has been driving, and does nothing if that is not known yet. The log says `the vehicle's transform found (it went with the camera)` and, on each tap, which source the nose came from.
 - **Hold height at speed lets go while you look up or down.** The stick or the mouse's vertical motion releases the hold (and a moment after); the angle you look to becomes the held one. The vehicle's place is smoothed in the camera's own axes so its bounce does not shake the camera. The log has a `camera: height hold` line each second while it is on.
 - **F10, Picture: "Vehicle camera: tap R3 to recenter"** (on by default) turns the R3 tap off.
+
+## xess.30
+
+- **Hold height at speed also holds the view's tilt.** The log showed the camera's place over the vehicle stayed put with the hold on, but the tilt of the view still changed with speed (about -1.6 to -7.7 degrees), which moves the scene up and down on screen. The hold now keeps how far over the line to the vehicle the camera looks, as it was when slow. It still lets go while you look up or down.
+- **The vehicle's transform is kept at any camera distance** (it was dropped when the camera was more than 30 m away, which the distance option allows); the range is 80 m.
+- **Recenter:** the way-it-drives fallback is no longer updated while the recenter itself turns the camera (that made the second and third passes chase a wrong direction).

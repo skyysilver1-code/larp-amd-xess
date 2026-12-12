@@ -211,6 +211,11 @@ fn steering_error() -> Option<(f32, &'static str)> {
     Some((recenter::error(car, camera), from))
 }
 
+/// A recenter is under way now.
+pub fn recentering_now() -> bool {
+    recentering()
+}
+
 /// The recenter's heading and pitch for this update, given the camera's own
 /// `(h, p)`; clears it when it is done.
 fn recentered(h: f32, p: f32) -> (f32, f32) {
@@ -311,7 +316,7 @@ const MOST_CANDIDATES: usize = 48;
 /// A search that found nothing is not made again before this, `now_us()`.
 static SCAN_AFTER_US: AtomicU64 = AtomicU64::new(0);
 /// The vehicle's transform is taken within this of the camera, metres.
-const TRANSFORM_WITHIN: f32 = 30.0;
+const TRANSFORM_WITHIN: f32 = 80.0;
 /// How far into the vehicle, and how many bytes of pointers, are looked at.
 const SCAN_BYTES: u64 = 0x400;
 const SCAN_POINTERS: u64 = 0x200;
