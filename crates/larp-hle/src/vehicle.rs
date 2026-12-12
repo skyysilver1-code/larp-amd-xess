@@ -19,12 +19,22 @@
 //!   auto-center update is hooked; while the player is in a vehicle the
 //!   camera is held where the player left it, its springs at rest.
 //!
+//! - Recenter (always on, build 1.0.2.1): a tap of the right stick (R3, or
+//!   the key or middle click that sends it) while riding in a vehicle
+//!   eases the follow camera's heading and pitch back to straight behind
+//!   it in a quarter of a second. A hold is the title's own look behind
+//!   and does nothing here. [`watch_recenter_button`] sees the pad,
+//!   `auto_center_state` does the easing at the camera's auto-center
+//!   update (the same hook as the auto-center option).
+//!
 //! Ported (reduced) from Darner (`crates/darner-hle/src/mousehook.rs`,
 //! GPL-3.0, TrustNo1; the same upstream as `crate::mousehook`): the seat read from the
 //! title's entity / component state, and the auto-center bypass.
 
+mod recenter;
+
 use std::cell::RefCell;
-use std::sync::LazyLock;
+use std::sync::{LazyLock, Mutex, PoisonError};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
@@ -99,6 +109,77 @@ static START: LazyLock<Instant> = LazyLock::new(Instant::now);
 
 fn now_us() -> u64 {
     START.elapsed().as_micros() as u64 + 1
+}
+
+/// A recenter under way: when it began, and the heading and pitch the
+/// camera had then (taken at the first auto-center update).
+struct Recentering {
+    began_us: u64,
+    from: Option<(f32, f32)>,
+}
+
+static RECENTERING: Mutex<Option<Recentering>> = Mutex::new(None);
+/// When the right stick went down, `now_us()`; 0 if it is up.
+static R3_DOWN_AT: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the right stick's press, as the title will have it (the pad's,
+/// or the key or middle click that sends it), is down, once per poll: a
+/// tap while riding in a vehicle starts a recenter of the follow camera.
+pub fn watch_recenter_button(down: bool) {
+    let now = now_us();
+    if down {
+        let _ = R3_DOWN_AT.compare_exchange(0, now, Ordering::Relaxed, Ordering::Relaxed);
+        return;
+    }
+    let at = R3_DOWN_AT.swap(0, Ordering::Relaxed);
+    if at == 0 || !recenter::is_tap(at, now) || !AC_HOOKED.load(Ordering::Relaxed) {
+        return;
+    }
+    // Only the follow camera of a car, boat or bike: not on foot, not at
+    // an aircraft's controls, not in first person, not in a cutscene.
+    let riding = matches!(seat(), Seat::Driver | Seat::Passenger);
+    if !riding
+        || crate::firstperson::on()
+        || crate::firstperson::view_mode() == Some(2)
+        || is_cinematic_camera_active()
+    {
+        return;
+    }
+    *RECENTERING.lock().unwrap_or_else(PoisonError::into_inner) =
+        Some(Recentering { began_us: now, from: None });
+    tracing::debug!("vehicle controls: camera recenter asked (tap of the right stick)");
+}
+
+/// Whether a recenter is under way (and not given up on).
+fn recentering() -> bool {
+    let mut under_way = RECENTERING.lock().unwrap_or_else(PoisonError::into_inner);
+    match under_way.as_ref() {
+        Some(r) if (now_us().saturating_sub(r.began_us) as f32 / 1.0e6) < recenter::GIVE_UP_SECONDS => true,
+        Some(_) => {
+            *under_way = None;
+            false
+        }
+        None => false,
+    }
+}
+
+/// The recenter's heading and pitch for this update, given the camera's own
+/// `(h, p)`; clears it when it is done.
+fn recentered(h: f32, p: f32) -> (f32, f32) {
+    let mut under_way = RECENTERING.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some(r) = under_way.as_mut() else {
+        return (h, p);
+    };
+    let from = *r.from.get_or_insert_with(|| {
+        tracing::info!(heading = h, pitch = p, "vehicle controls: camera recenter from");
+        (h, p)
+    });
+    let elapsed = now_us().saturating_sub(r.began_us) as f32 / 1.0e6;
+    let (now, done) = recenter::at(from, elapsed);
+    if done {
+        *under_way = None;
+    }
+    now
 }
 
 /// Records live mouse motion for `vehicle_auto_center = auto` (1.5 s hold).
@@ -198,7 +279,8 @@ pub fn keyboard_driving() -> bool {
 pub unsafe fn install(blake3_hex: &str, base: usize) {
     let driving = mouse::keyboard_driving_wanted();
     let ac_mode = mouse::vehicle_auto_center_mode();
-    let hook_auto_center = ac_mode != AutoCenterMode::On || crate::mousehook::active();
+    // The recenter rides on the same hook, so it is always installed.
+    let hook_auto_center = true;
     let weapon_read = mouse::weapon_read_wanted();
     let flight_keys = mouse::flight_keys_wanted();
     if !driving && !hook_auto_center && !weapon_read && !flight_keys {
@@ -286,7 +368,12 @@ unsafe extern "C" fn ac_returned(_rax: u64, slot: *mut u64) {
 /// The heading / pitch the auto-center at `ac` follows, when its update is
 /// to be bypassed (flag 0, the player in a vehicle).
 fn auto_center_state(ac: u64, flag: u64) -> Option<(f32, f32)> {
-    if !should_bypass_auto_center() || (flag & 0xff) != 0 || !ptr_ok(ac) || seat() == Seat::None {
+    let recentering = recentering();
+    if (!should_bypass_auto_center() && !recentering)
+        || (flag & 0xff) != 0
+        || !ptr_ok(ac)
+        || seat() == Seat::None
+    {
         return None;
     }
     // SAFETY: `ac + 0xd8` / `ac + 0xe0` hold pointers to the current heading
@@ -302,7 +389,10 @@ fn auto_center_state(ac: u64, flag: u64) -> Option<(f32, f32)> {
             (p_ptr as *const f32).read_unaligned(),
         )
     };
-    (h.is_finite() && p.is_finite()).then_some((h, p))
+    if !(h.is_finite() && p.is_finite()) {
+        return None;
+    }
+    Some(if recentering { recentered(h, p) } else { (h, p) })
 }
 
 /// A damped spring (0x1c bytes) at rest at `val`.

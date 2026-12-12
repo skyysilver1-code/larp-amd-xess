@@ -27,3 +27,16 @@ The title's frame matrix has the rows right, forward, up (z up) and position.
 
 `camera: source frame hook installed` says the source frame is hooked; if it
 says `not hooked`, only the viewport follows the offsets.
+
+## Recenter (tap R3)
+
+While you ride in a vehicle (driver or passenger, third person), a quick tap of
+the right stick press (R3, or the key or middle click that sends it, `C` by
+default) eases the follow camera's heading and pitch back to straight behind
+the vehicle in about a quarter of a second. Holding it is the title's own look
+behind and nothing else happens. Your distance, height, pitch and zoom stay.
+It does nothing on foot, in an aircraft, in first person or in a cutscene.
+
+`play.log.err` logs `vehicle controls: camera recenter from` with the heading
+and pitch the camera had; send that line if the camera ends anywhere but
+behind the vehicle.

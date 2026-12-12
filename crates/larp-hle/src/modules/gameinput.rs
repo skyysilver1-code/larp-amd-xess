@@ -1016,6 +1016,8 @@ impl State {
         let typed = if mapped { fallback(&keys) } else { PadState::default() };
         let capture = mapped && mouse::mouse_captured();
         let fallback = (!any_pad).then(PadState::default);
+        // The right stick's press, from any pad or the key that sends it.
+        let mut right_stick = false;
         for (slot, pad) in pads.into_iter().chain([fallback]).enumerate() {
             // The keyboard also presses every connected pad: hosts list
             // pads that press nothing (a keyboard's analog-joystick
@@ -1024,8 +1026,11 @@ impl State {
             // start screen) never heard the keyboard.
             let keys = self.taps[slot].poll(typed, capture && pad.is_some(), now);
             let pad = pad.map(|p| with_keys(p, &keys));
+            right_stick |= pad.is_some_and(|p| p.buttons & RIGHT_STICK != 0);
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
+        // A tap of it recenters the vehicle camera; the title is told as usual.
+        crate::vehicle::watch_recenter_button(right_stick);
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
         events
     }
