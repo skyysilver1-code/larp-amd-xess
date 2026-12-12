@@ -3,7 +3,7 @@
 //! F10 menu (Controls, Camera) and of `settings.ini`.
 //!
 //! The title keeps the frame of the camera it renders (the matrix, its rows
-//! right, up, back and position, then at `+0x50` the vertical field of
+//! right, forward, up and position, then at `+0x50` the vertical field of
 //! view), copies it each tick and makes the main viewport from the copy.
 //! The one call that does that is redirected and the copy changed: the
 //! projection, culling, the upscaler's and frame generation's camera all
@@ -149,8 +149,8 @@ unsafe fn adjust(frame: usize) {
         state.logged = true;
         tracing::info!(
             right = ?&before[0..3],
-            up = ?&before[4..7],
-            back = ?&before[8..11],
+            forward = ?&before[4..7],
+            up = ?&before[8..11],
             position = ?&before[12..15],
             fov,
             weight,

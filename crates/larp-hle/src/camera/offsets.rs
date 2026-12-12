@@ -56,8 +56,10 @@ fn clamped(value: f32, (low, high): (f32, f32)) -> f32 {
     if value.is_finite() { value.clamp(low, high) } else { 0.0 }
 }
 
-/// A camera frame's matrix: sixteen floats, the rows right, up, back and
-/// position in the world (`larp_game::hooks::Viewports::camera`).
+/// A camera frame's matrix: sixteen floats, the rows right, forward, up and
+/// position in the world (z up). The title's frame is laid out so; the
+/// first frame logged by [`super`] shows it (row 1 level, row 2 near
+/// straight up), which `larp_game::hooks::Viewports::camera` has wrong.
 pub type Matrix = [f32; 16];
 
 fn row(m: &Matrix, i: usize) -> [f32; 3] {
@@ -74,8 +76,8 @@ fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
-/// Whether `m` is a camera we know how to move: finite, with right, up and
-/// back three perpendicular unit vectors. Anything else is left alone.
+/// Whether `m` is a camera we know how to move: finite, with right, forward
+/// and up three perpendicular unit vectors. Anything else is left alone.
 pub fn is_camera(m: &Matrix) -> bool {
     if m.iter().any(|f| !f.is_finite()) {
         return false;
@@ -86,40 +88,41 @@ pub fn is_camera(m: &Matrix) -> bool {
     unit(r) && unit(u) && unit(b) && square(r, u) && square(r, b) && square(u, b) && row(m, 3).iter().all(|f| f.abs() < 1.0e7)
 }
 
-/// `m` moved and tilted by `offsets`, all in the camera's own axes: back by
-/// the distance, up by the height, then the view tilted down by the pitch
-/// about the camera's right axis. `weight` (0 to 1) is how much of it: the
+/// `m` moved and tilted by `offsets`, all in the camera's own axes: back
+/// (against its forward row) by the distance, up (along its up row) by the
+/// height, then the view tilted down by the pitch about the camera's right
+/// axis. `weight` (0 to 1) is how much of it: the
 /// ease into and out of the view. Rows that are not a camera are not touched.
 pub fn apply(m: &mut Matrix, offsets: Offsets, weight: f32) {
     let weight = if weight.is_finite() { weight.clamp(0.0, 1.0) } else { 0.0 };
     if weight == 0.0 || !is_camera(m) {
         return;
     }
-    let (up, back, pos) = (row(m, 1), row(m, 2), row(m, 3));
+    let (forward, up, pos) = (row(m, 1), row(m, 2), row(m, 3));
     let (distance, height) = (offsets.distance * weight, offsets.height * weight);
     let moved = [
-        pos[0] + back[0] * distance + up[0] * height,
-        pos[1] + back[1] * distance + up[1] * height,
-        pos[2] + back[2] * distance + up[2] * height,
+        pos[0] - forward[0] * distance + up[0] * height,
+        pos[1] - forward[1] * distance + up[1] * height,
+        pos[2] - forward[2] * distance + up[2] * height,
     ];
     set_row(m, 3, moved);
     let theta = (offsets.pitch * weight).to_radians();
     if theta != 0.0 {
         let (sin, cos) = theta.sin_cos();
-        // Forward is minus back. Tilting down: forward' = forward cos - up sin,
-        // so back' = back cos + up sin and up' = up cos - back sin.
-        let new_back = [
-            back[0] * cos + up[0] * sin,
-            back[1] * cos + up[1] * sin,
-            back[2] * cos + up[2] * sin,
+        // Tilting down about the right axis: forward' = forward cos - up sin
+        // and up' = up cos + forward sin.
+        let new_forward = [
+            forward[0] * cos - up[0] * sin,
+            forward[1] * cos - up[1] * sin,
+            forward[2] * cos - up[2] * sin,
         ];
         let new_up = [
-            up[0] * cos - back[0] * sin,
-            up[1] * cos - back[1] * sin,
-            up[2] * cos - back[2] * sin,
+            up[0] * cos + forward[0] * sin,
+            up[1] * cos + forward[1] * sin,
+            up[2] * cos + forward[2] * sin,
         ];
-        set_row(m, 1, new_up);
-        set_row(m, 2, new_back);
+        set_row(m, 1, new_forward);
+        set_row(m, 2, new_up);
     }
 }
 
@@ -139,20 +142,30 @@ pub fn zoomed(fov: f32, zoom: f32, weight: f32) -> f32 {
 mod tests {
     use super::*;
 
-    /// A camera at (10, 20, 30) looking along +y with z up: right = +x,
-    /// up = +z, back = -y.
+    /// A camera at (10, 20, 30) looking along +y with z up, the rows as the
+    /// title has them: right = +x, forward = +y, up = +z.
     fn camera() -> Matrix {
         [
             1.0, 0.0, 0.0, 0.0, //
+            0.0, 1.0, 0.0, 0.0, //
             0.0, 0.0, 1.0, 0.0, //
-            0.0, -1.0, 0.0, 0.0, //
             10.0, 20.0, 30.0, 1.0,
         ]
     }
 
     fn forward(m: &Matrix) -> [f32; 3] {
-        let b = row(m, 2);
-        [-b[0], -b[1], -b[2]]
+        row(m, 1)
+    }
+
+    /// The first frame the title's log showed, a car's camera in a corner:
+    /// level, a little tilted, looking mostly along +y and -x.
+    fn logged() -> Matrix {
+        [
+            0.8598743, -0.5105058, -2.766547e-9, 0.0, //
+            0.5101157, 0.8592172, -0.039086066, 0.0, //
+            0.019953666, 0.033609103, 0.99923587, 0.0, //
+            8.572697, 3.248059, 3.198195, 1.0,
+        ]
     }
 
     #[test]
@@ -177,12 +190,13 @@ mod tests {
     fn distance_moves_the_camera_back_and_height_up() {
         let mut m = camera();
         apply(&mut m, Offsets { distance: 4.0, height: 1.5, ..Offsets::NONE }, 1.0);
-        // Back is -y, up is +z.
+        // Back is -y (it looks along +y), up is +z: the distance is the
+        // level move, the height the vertical one.
         assert_eq!(row(&m, 3), [10.0, 16.0, 31.5]);
         // The view's directions are unchanged.
         assert_eq!(row(&m, 0), [1.0, 0.0, 0.0]);
-        assert_eq!(row(&m, 1), [0.0, 0.0, 1.0]);
-        assert_eq!(row(&m, 2), [0.0, -1.0, 0.0]);
+        assert_eq!(row(&m, 1), [0.0, 1.0, 0.0]);
+        assert_eq!(row(&m, 2), [0.0, 0.0, 1.0]);
         assert_eq!(m[3], 0.0);
         assert_eq!(m[15], 1.0);
     }
@@ -217,6 +231,24 @@ mod tests {
         let mut broken = camera();
         broken[14] = f32::NAN;
         assert!(!is_camera(&broken));
+    }
+
+    #[test]
+    fn the_logged_frame_is_a_camera_and_distance_is_level_while_height_is_vertical() {
+        let mut m = logged();
+        assert!(is_camera(&m));
+        let before = row(&m, 3);
+        apply(&mut m, Offsets { distance: 4.0, ..Offsets::NONE }, 1.0);
+        let after = row(&m, 3);
+        let moved = [after[0] - before[0], after[1] - before[1], after[2] - before[2]];
+        // Back along the view: against forward, and almost level (it is tilted 2 degrees).
+        assert!(moved[0] * 0.5101157 + moved[1] * 0.8592172 < -3.9);
+        assert!(moved[2].abs() < 0.2, "{moved:?}");
+        let mut h = logged();
+        apply(&mut h, Offsets { height: 2.0, ..Offsets::NONE }, 1.0);
+        let after = row(&h, 3);
+        assert!((after[2] - before[2] - 2.0 * 0.99923587).abs() < 1.0e-4);
+        assert!((after[0] - before[0]).abs() < 0.1 && (after[1] - before[1]).abs() < 0.1);
     }
 
     #[test]
