@@ -27,6 +27,8 @@ use crate::askwhy::{Ask, Who};
 use crate::hostmem::Pool;
 use crate::pipeline::{WindowsIdentity, set_windows_identity};
 
+pub(crate) mod sendprep;
+
 /// Resource states without the console's own bits (compression hints from
 /// bit 25 up), which the host rejects.
 pub(crate) fn pc_state(state: u32) -> u32 {
@@ -575,6 +577,19 @@ pub(crate) struct CopyUp {
     pub(crate) len: u64,
 }
 
+/// The bytes of [`Host::zeros`].
+pub(crate) const ZEROS_LEN: u64 = 1 << 16;
+
+/// The copies from [`Host::zeros`] that fill `tail` bytes from offset `len`
+/// of a buffer with zeros: where in the buffer, and how many bytes, each
+/// [`ZEROS_LEN`] at most. None for no tail.
+pub(crate) fn zero_pieces(len: u64, tail: u64) -> impl Iterator<Item = (u64, u64)> {
+    (0..tail.div_ceil(ZEROS_LEN)).map(move |i| {
+        let done = i * ZEROS_LEN;
+        (len + done, (tail - done).min(ZEROS_LEN))
+    })
+}
+
 /// Disjoint ranges `[from, to)` of one buffer by their start, those that
 /// touch joined.
 /// Borrowed equivalent of [`CopyUp`] so callers can submit without cloning
@@ -927,6 +942,19 @@ mod oversized_generation_tests {
 #[cfg(test)]
 mod copy_runs_tests {
     use super::*;
+
+    /// A tail's zeros come in pieces of the zeros' size at most, end to
+    /// end from the upload's end, all of the tail and nothing past it.
+    #[test]
+    fn zero_pieces_cover_the_tail_and_nothing_else() {
+        assert_eq!(zero_pieces(1024, 0).count(), 0);
+        assert_eq!(zero_pieces(1024, 64_512).collect::<Vec<_>>(), [(1024, 64_512)]);
+        assert_eq!(zero_pieces(0, ZEROS_LEN).collect::<Vec<_>>(), [(0, ZEROS_LEN)]);
+        assert_eq!(
+            zero_pieces(100, 2 * ZEROS_LEN + 7).collect::<Vec<_>>(),
+            [(100, ZEROS_LEN), (100 + ZEROS_LEN, ZEROS_LEN), (100 + 2 * ZEROS_LEN, 7)]
+        );
+    }
 
     #[test]
     fn repeated_copy_spans_keep_the_last_input_index() {
@@ -8217,15 +8245,23 @@ impl Host {
                     len: c.len,
                 });
             }
+            let zeros = self.zeros();
             for send in &up {
+                let class = if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken };
                 copies.push(CopyRef {
-                    class: if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken },
+                    class,
                     to: &send.copy.buffer,
                     from: &send.upload,
                     offset: send.offset,
                     at: 0,
                     len: send.len,
                 });
+                // (A copy has a tail to fill only where there are zeros.)
+                if let Some(zeros) = zeros {
+                    for (at, len) in zero_pieces(send.len, send.tail) {
+                        copies.push(CopyRef { class, to: &send.copy.buffer, from: zeros, offset: 0, at, len });
+                    }
+                }
             }
             if let Some((ref queued, ref buffer)) = heap {
                 for q in queued {
@@ -8329,17 +8365,26 @@ impl Host {
         }
         let (owned, up): (Vec<_>, Vec<_>) = owned.into_iter().partition(|send| send.copy.readback().is_some());
         if !up.is_empty() {
-            let copies: Vec<CopyUp> = up
-                .iter()
-                .map(|send| CopyUp {
-                    class: if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken },
+            let zeros = self.zeros();
+            let mut copies: Vec<CopyUp> = Vec::with_capacity(up.len());
+            for send in &up {
+                let class = if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken };
+                copies.push(CopyUp {
+                    class,
                     to: send.copy.buffer.clone(),
                     from: send.upload.clone(),
                     offset: send.offset,
                     at: 0,
                     len: send.len,
-                })
-                .collect();
+                });
+                // (A copy has a tail to fill only where there are zeros.)
+                if let Some(zeros) = zeros {
+                    for (at, len) in zero_pieces(send.len, send.tail) {
+                        let (to, from) = (send.copy.buffer.clone(), zeros.clone());
+                        copies.push(CopyUp { class, to, from, offset: 0, at, len });
+                    }
+                }
+            }
             self.copy_send(number, &copies);
             // Until this submission has finished (it is counted started),
             // whose queue runs behind the copies: the copies they go into,
@@ -10788,17 +10833,45 @@ impl Host {
             crate::list::recycle(lists, &order);
             return;
         }
+        self.send_late(queue, |submitted| self.execute_late_locked(submitted, lists, order, queue, after));
+    }
+
+    /// Keep a split submission atomic: sweeps, then holds the submission lock
+    /// while `send` plans and sends every group, so groups of one submission
+    /// are not interleaved with other submission paths.
+    pub(super) fn send_late(&self, _queue: usize, send: impl FnOnce(&mut [u64; 2]) -> usize) {
+        self.sweep(true);
+        let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = send(&mut submitted);
+    }
+
+    /// [`Host::execute_late`] with `self.submitted` already held by the caller
+    /// (used by [`sendprep::execute`] so a split submission's groups are planned
+    /// and sent atomically). Returns how many lists were sent.
+    pub(super) fn execute_late_locked(
+        &self,
+        submitted: &mut [u64; 2],
+        lists: Vec<crate::list::Detached>,
+        order: Vec<usize>,
+        queue: usize,
+        after: [u64; 2],
+    ) -> usize {
+        if order.is_empty() {
+            crate::list::recycle(lists, &order);
+            return 0;
+        }
         // The profiler's zones of what is done here around the submission.
         let _zones = crate::submitzones::enter(crate::submitzones::Place::Join);
         late_threads();
+        let n_lists = order.len();
         let sent = {
             let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
-            self.submit(&runs, true, false, queue, after)
+            self.submit_locked(submitted, &runs, true, false, queue, after)
         };
-        let Some((submitted, sent)) = sent else {
+        let Some(sent) = sent else {
             // (Not reached: a submission sent ahead always comes back.)
             crate::list::recycle(lists, &order);
-            return;
+            return 0;
         };
         let most = {
             let mut line = line();
@@ -10853,7 +10926,7 @@ impl Host {
         // (The lists of landed flights are reset by the lander, which each
         // landing wakes: not here, on the thread the frame waits for, nor
         // on the relay, whose landings every settle waits for.)
-        drop(submitted);
+        n_lists
     }
 
     /// Runs `list`, a closed list of frame generation's
@@ -10988,16 +11061,29 @@ impl Host {
         queue: usize,
         after: [u64; 2],
     ) -> Option<(std::sync::MutexGuard<'a, [u64; 2]>, Sent)> {
+        let _zones = crate::submitzones::submission();
+        crate::submitzones::to(crate::submitzones::Place::Sweep);
+        self.sweep(late);
+        crate::submitzones::to(crate::submitzones::Place::Lock);
+        let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        let sent = self.submit_locked(&mut submitted, runs, late, own, queue, after)?;
+        Some((submitted, sent))
+    }
+
+    fn submit_locked(
+        &self,
+        mut submitted: &mut [u64; 2],
+        runs: &[&HostList],
+        late: bool,
+        own: bool,
+        queue: usize,
+        after: [u64; 2],
+    ) -> Option<Sent> {
         let queue = if late { queue } else { crate::queues::GRAPHICS };
         // Diagnostics, with the fed heap's check: the lists' host queue,
         // for its lines (`crate::heapfeed::Reads::check`).
         #[cfg(feature = "diagnostics")]
         let _fed = crate::heapfeed::Submitting::to(queue);
-        // The profiler's zones of the stages from here to the return.
-        let _zones = crate::submitzones::submission();
-        crate::submitzones::to(crate::submitzones::Place::Sweep);
-        self.sweep(late);
-        crate::submitzones::to(crate::submitzones::Place::Lock);
         let active = enter_submit_guard();
         #[cfg(feature = "diagnostics")]
         let called = std::time::Instant::now();
@@ -11007,7 +11093,6 @@ impl Host {
         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::Begin);
         // One submission at a time from preparation to copy-back: snapshots
         // and the ranges shaders write are per host copy, not per submission.
-        let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
         #[cfg(feature = "diagnostics")]
         let locked = std::time::Instant::now();
         crate::submitzones::to(crate::submitzones::Place::Plan);
@@ -11486,7 +11571,7 @@ impl Host {
                 sent_at: crate::cardzones::sent_at(),
             };
             working(was_working);
-            return Some((submitted, sent));
+            return Some(sent);
         }
         // Diagnostics: each list on its own, timed (`LARP_GPU_TIMING`).
         #[cfg(feature = "diagnostics")]
@@ -11677,11 +11762,8 @@ impl Host {
         if crate::host::late() {
             crate::shadow::relay_fetched(*QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()));
         }
-        // What waited for this submission goes once the submission lock is
-        // let go (the drops need no lock of ours, and no other submission
-        // need wait for them), and still before the caller hears that the
+        // What waited for this submission goes before the caller hears that the
         // submission is done.
-        drop(submitted);
         bury(this_submission);
         working(was_working);
         None
@@ -18225,6 +18307,21 @@ impl Host {
                 None
             }
         }
+    }
+
+    /// [`ZEROS_LEN`] bytes of zeros in the card's memory, for copies to
+    /// take zeros from (`crate::shadow::OwnedSend::tail`): a committed
+    /// buffer as the system made it, which nothing writes. Made at the
+    /// first call, for the run; none if it could not be made then.
+    pub(crate) fn zeros(&self) -> Option<&'static ID3D12Resource> {
+        static ZEROS: OnceLock<Option<ID3D12Resource>> = OnceLock::new();
+        ZEROS
+            .get_or_init(|| {
+                let zeros = self.uav_buffer(Pool::Copies, ZEROS_LEN)?;
+                name(&zeros, || "zeros for copies' tails".to_owned());
+                Some(zeros)
+            })
+            .as_ref()
     }
 
     /// A device-local buffer shaders may write (unordered access) and indirect
