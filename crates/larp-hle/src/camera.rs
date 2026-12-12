@@ -48,6 +48,8 @@ const FIRST_PERSON_MODE: u32 = 2;
 
 /// The time constant of the ease into the view or out of a seat.
 const EASE_SECONDS: f32 = 0.25;
+/// How often the title's own camera is logged while riding (`sample`).
+const SAMPLE_SECONDS: f32 = 0.5;
 /// Below this weight nothing is changed.
 const NEGLIGIBLE: f32 = 0.0005;
 
@@ -101,6 +103,9 @@ struct State {
     out: Option<Frame>,
     /// The source frame was moved this tick, so the viewport's copy is not.
     applied: bool,
+    /// The last drive sample: when, and where the title's camera was.
+    sample_at: Option<Instant>,
+    sample_pos: [f32; 3],
 }
 
 static STATE: Mutex<State> = Mutex::new(State {
@@ -111,7 +116,41 @@ static STATE: Mutex<State> = Mutex::new(State {
     base: None,
     out: None,
     applied: false,
+    sample_at: None,
+    sample_pos: [0.0; 3],
 });
+
+/// While riding, twice a second: the title's own camera (before the
+/// offsets), its height, tilt and field of view, and how fast it moves, so
+/// that what speed does to the view can be read off the log.
+fn sample(state: &mut State, own: &Frame, weight: f32) {
+    let now = Instant::now();
+    let due = state.sample_at.is_none_or(|at| now.duration_since(at).as_secs_f32() >= SAMPLE_SECONDS);
+    if !due {
+        return;
+    }
+    if cut() || !matches!(vehicle::seat(), Seat::Driver | Seat::Passenger) || !offsets::is_camera(&own.0) {
+        state.sample_at = None;
+        return;
+    }
+    let m = &own.0;
+    let position = [m[12], m[13], m[14]];
+    let speed = state.sample_at.map(|at| {
+        let seconds = now.duration_since(at).as_secs_f32().max(1.0e-3);
+        let d = [position[0] - state.sample_pos[0], position[1] - state.sample_pos[1], position[2] - state.sample_pos[2]];
+        (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt() / seconds
+    });
+    state.sample_at = Some(now);
+    state.sample_pos = position;
+    tracing::info!(
+        speed_mps = ?speed,
+        height = position[2],
+        tilt_degrees = m[6].clamp(-1.0, 1.0).asin().to_degrees(),
+        fov = own.1,
+        weight,
+        "camera: drive sample (the title's own camera)"
+    );
+}
 
 fn same(a: &Frame, b: &Frame) -> bool {
     a.1.to_bits() == b.1.to_bits() && a.0.iter().zip(&b.0).all(|(x, y)| x.to_bits() == y.to_bits())
@@ -217,6 +256,7 @@ unsafe fn adjust_source(frame: usize) {
     state.base = Some(input);
     state.out = None;
     state.applied = false;
+    sample(&mut state, &input, weight);
     let put = |frame_in: &Frame| {
         // SAFETY: as above.
         unsafe {

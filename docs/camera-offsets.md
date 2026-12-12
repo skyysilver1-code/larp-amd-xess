@@ -40,3 +40,11 @@ It does nothing on foot, in an aircraft, in first person or in a cutscene.
 `play.log.err` logs `vehicle controls: camera recenter from` with the heading
 and pitch the camera had; send that line if the camera ends anywhere but
 behind the vehicle.
+
+## Drive sample (diagnostic)
+
+While you ride, `play.log.err` gets `camera: drive sample (the title's own
+camera)` twice a second: speed in metres per second, the camera's height,
+its tilt in degrees and the field of view, all as the title has them before
+our offsets. Drive from a stop up to speed and back, then send the log: it
+shows what speed does to the camera's height and tilt.
