@@ -17,6 +17,8 @@ static ON: AtomicBool = AtomicBool::new(false);
 /// The mode is ours, and what the title's was.
 static HELD: AtomicBool = AtomicBool::new(false);
 static SAVED: AtomicU32 = AtomicU32::new(0);
+/// The view mode the selector last saw, before this module's change; none yet.
+static VIEW_MODE: AtomicU32 = AtomicU32::new(u32::MAX);
 
 /// The option's value (`crate::settings`).
 pub fn set(on: bool) {
@@ -25,6 +27,15 @@ pub fn set(on: bool) {
 
 pub fn on() -> bool {
     ON.load(Ordering::Acquire)
+}
+
+/// The title's view mode as the camera selector last saw it (2 is first
+/// person); `None` before the selector has run.
+pub fn view_mode() -> Option<u32> {
+    match VIEW_MODE.load(Ordering::Relaxed) {
+        u32::MAX => None,
+        mode => Some(mode),
+    }
 }
 
 /// At the entry of the title's camera selector: the view mode at `mode`
@@ -37,6 +48,7 @@ pub fn on() -> bool {
 pub unsafe fn selecting(mode: *mut u32) {
     // SAFETY: the caller's view mode.
     let now = unsafe { mode.read_unaligned() };
+    VIEW_MODE.store(now, Ordering::Relaxed);
     if on() {
         if now != FIRST_PERSON {
             if !HELD.swap(true, Ordering::Relaxed) {
@@ -71,5 +83,7 @@ mod tests {
         set(false);
         assert_eq!(select(), 1);
         assert_eq!(select(), 1);
+        // The mode the selector last saw, the title's own once it is given back.
+        assert_eq!(view_mode(), Some(1));
     }
 }
